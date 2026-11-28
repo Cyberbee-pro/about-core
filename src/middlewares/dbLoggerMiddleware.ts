@@ -64,6 +64,8 @@ export const dbLoggerMiddleware = (
               ip,
               userAgent,
               dayKey,
+              level: "INFO" as LogLevel,
+              statusCode: { $lt: 400 },
             },
             {
               $inc: { visits: 1 },

@@ -175,6 +175,8 @@ describe("about-core API & Middleware Integration Tests", () => {
           endpoint: "/health",
           userAgent: "jest-agent/1.0",
           dayKey: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+          level: "INFO",
+          statusCode: { $lt: 400 },
         }),
         expect.objectContaining({
           $inc: { visits: 1 },

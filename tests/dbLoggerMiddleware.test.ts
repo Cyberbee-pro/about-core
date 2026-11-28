@@ -70,14 +70,26 @@ describe("dbLoggerMiddleware daily GET deduplication", () => {
           $setOnInsert?: Record<string, unknown>;
         }
       ) => {
-        let doc = store.find(
-          (entry) =>
+        let doc = store.find((entry) => {
+          const matchesStatusCode =
+            filter.statusCode === undefined
+              ? true
+              : typeof filter.statusCode === "object" &&
+                  filter.statusCode !== null &&
+                  "$lt" in filter.statusCode
+                ? entry.statusCode < Number((filter.statusCode as { $lt: number }).$lt)
+                : entry.statusCode === filter.statusCode;
+
+          return (
             entry.method === filter.method &&
             entry.endpoint === filter.endpoint &&
             entry.ip === filter.ip &&
             entry.userAgent === filter.userAgent &&
-            entry.dayKey === filter.dayKey
-        );
+            entry.dayKey === filter.dayKey &&
+            (filter.level === undefined || entry.level === filter.level) &&
+            matchesStatusCode
+          );
+        });
 
         if (!doc) {
           doc = {
@@ -226,5 +238,43 @@ describe("dbLoggerMiddleware daily GET deduplication", () => {
     expect(store.every((entry) => entry.visits === 1)).toBe(true);
     expect(store[2].level).toBe("WARN");
     expect(store[3].level).toBe("ERROR");
+  });
+
+  it("does not modify an earlier ERROR entry when a later GET request succeeds", async () => {
+    await invokeMiddleware({
+      method: "GET",
+      url: "/api/v1/projects",
+      statusCode: 500,
+      ip: "203.0.113.10",
+      userAgent: "Mozilla/5.0 Chrome",
+    });
+    await invokeMiddleware({
+      method: "GET",
+      url: "/api/v1/projects",
+      statusCode: 200,
+      ip: "203.0.113.10",
+      userAgent: "Mozilla/5.0 Chrome",
+    });
+    await invokeMiddleware({
+      method: "GET",
+      url: "/api/v1/projects",
+      statusCode: 200,
+      ip: "203.0.113.10",
+      userAgent: "Mozilla/5.0 Chrome",
+    });
+
+    expect(store).toHaveLength(2);
+    expect(store[0]).toMatchObject({
+      level: "ERROR",
+      statusCode: 500,
+      visits: 1,
+    });
+    expect(store[0].message).toContain("GET /api/v1/projects 500 - ");
+    expect(store[1]).toMatchObject({
+      level: "INFO",
+      statusCode: 200,
+      visits: 2,
+      message: "GET /api/v1/projects 200 (visits: 2)",
+    });
   });
 });
