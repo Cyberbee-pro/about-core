@@ -1,6 +1,6 @@
 # about-core (Headless CMS API)
 
-The centralized backend API powering the [shibraj.dev](https://shibraj.dev) Next.js web portfolio and the native Kotlin Android client. 
+The centralized backend API powering the [about client](https://github.com/Cyberbee-pro/About-admin-client) Next.js web portfolio and the native Kotlin Android client. 
 
 Built for a serverless environment (Vercel), this API handles project versioning, dynamic 3D asset delivery (with exploded view toggles), and custom daily MongoDB request logging.
 
