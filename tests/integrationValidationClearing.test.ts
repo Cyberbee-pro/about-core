@@ -674,4 +674,252 @@ describe("In-Memory MongoDB Integration & Clearing Tests", () => {
       expect(res2.body.message).toMatch(/videoDemo must be a valid http or https URL/i);
     });
   });
+
+  describe("5. Real-DB Project & Version Update Fixes + Configurable Upload Cap", () => {
+    it("PUT /api/v1/projects/:id unsets endDate when sent '' and still rejects endDate < startDate", async () => {
+      const proj = await Project.create({
+        title: "EndDate Clear Project",
+        slug: "enddate-clear-project",
+        category: "web",
+        description: "EndDate unset test",
+        image: "https://example.com/banner.png",
+        startDate: new Date("2025-01-01T00:00:00.000Z"),
+        endDate: new Date("2025-06-01T00:00:00.000Z"),
+        status: "active",
+      });
+
+      const invalidRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ endDate: "2024-01-01T00:00:00.000Z" });
+
+      expect(invalidRes.status).toBe(400);
+      expect(invalidRes.body.message).toMatch(/endDate cannot be earlier than startDate/i);
+
+      const dbBeforeClear = await Project.findById(proj._id).lean();
+      expect(dbBeforeClear?.endDate).toEqual(new Date("2025-06-01T00:00:00.000Z"));
+
+      const clearRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ endDate: "" });
+
+      expect(clearRes.status).toBe(200);
+      expect(clearRes.body.data.endDate).toBeUndefined();
+
+      const adminRes = await request(app)
+        .get("/api/v1/admin/projects")
+        .set("Authorization", "Bearer test-secret-token");
+
+      expect(adminRes.status).toBe(200);
+      const adminProj = (adminRes.body.data as Array<Record<string, unknown>>).find(
+        (p) => String(p._id) === String(proj._id)
+      );
+      expect(adminProj).toBeDefined();
+      expect(adminProj?.endDate).toBeUndefined();
+
+      const dbAfterClear = await Project.findById(proj._id).lean();
+      expect(dbAfterClear).toBeDefined();
+      expect(dbAfterClear?.endDate).toBeUndefined();
+      expect("endDate" in (dbAfterClear as Record<string, unknown>)).toBe(false);
+    });
+
+    it("PUT /api/v1/projects/:id merges threeDModel settings for JSON and multipart without wiping fileUrl", async () => {
+      const existingUrl = "https://res.cloudinary.com/demo/raw/upload/v1/model";
+      const proj = await Project.create({
+        title: "3D Merge Project",
+        slug: "3d-merge-project",
+        category: "graphics",
+        description: "3D partial merge test",
+        image: "https://example.com/banner.png",
+        startDate: new Date("2025-01-01T00:00:00.000Z"),
+        status: "active",
+        threeDModel: {
+          fileUrl: existingUrl,
+          initialRotation: [0, 0, 0],
+          enableExplodedView: false,
+        },
+      });
+
+      // 1. JSON partial update without fileUrl
+      const jsonRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({
+          threeDModel: {
+            initialRotation: [0.25, 1.57, 0],
+            enableExplodedView: true,
+          },
+        });
+
+      expect(jsonRes.status).toBe(200);
+      const afterJson = await Project.findById(proj._id).lean();
+      expect(afterJson?.threeDModel?.fileUrl).toBe(existingUrl);
+      expect(afterJson?.threeDModel?.initialRotation).toEqual([0.25, 1.57, 0]);
+      expect(afterJson?.threeDModel?.enableExplodedView).toBe(true);
+
+      // 2. Multipart FormData partial update without fileUrl
+      const formRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .field(
+          "threeDModel",
+          JSON.stringify({
+            initialRotation: [1, 2, 3],
+            enableExplodedView: false,
+          })
+        );
+
+      expect(formRes.status).toBe(200);
+      const afterForm = await Project.findById(proj._id).lean();
+      expect(afterForm?.threeDModel?.fileUrl).toBe(existingUrl);
+      expect(afterForm?.threeDModel?.initialRotation).toEqual([1, 2, 3]);
+      expect(afterForm?.threeDModel?.enableExplodedView).toBe(false);
+
+      // 3. Invalid initialRotation / enableExplodedView returns 400 and preserves stored data
+      const badRotRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ threeDModel: { initialRotation: [1, 2] } });
+      expect(badRotRes.status).toBe(400);
+
+      const badBoolRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ threeDModel: { enableExplodedView: "maybe" } });
+      expect(badBoolRes.status).toBe(400);
+
+      // 4. Multipart upload WITH new .glb file and string "false" enableExplodedView
+      const uploadRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .field(
+          "threeDModel",
+          JSON.stringify({
+            initialRotation: [0.5, 0.5, 0.5],
+            enableExplodedView: "false",
+          })
+        )
+        .attach("threeDModel", Buffer.from("fake-glb-data"), {
+          filename: "updated.glb",
+          contentType: "model/gltf-binary",
+        });
+
+      expect(uploadRes.status).toBe(200);
+      const afterUpload = await Project.findById(proj._id).lean();
+      expect(afterUpload?.threeDModel?.fileUrl).toContain("https://res.cloudinary.com/demo/raw/");
+      expect(afterUpload?.threeDModel?.initialRotation).toEqual([0.5, 0.5, 0.5]);
+      expect(afterUpload?.threeDModel?.enableExplodedView).toBe(false);
+    });
+
+    it("enforces CL_MAX_SIZE 10 MB default (413) and respects env override on POST /api/v1/projects", async () => {
+      const prevMaxSize = process.env.CL_MAX_SIZE;
+      const oversizedBuffer = Buffer.alloc(Math.floor(10.5 * 1024 * 1024), 1);
+
+      try {
+        delete process.env.CL_MAX_SIZE;
+
+        const rejectedRes = await request(app)
+          .post("/api/v1/projects")
+          .set("Authorization", "Bearer test-secret-token")
+          .field("title", "Oversized Upload Project")
+          .field("category", "web")
+          .field("description", "Should reject > 10 MB")
+          .attach("image", oversizedBuffer, {
+            filename: "large.png",
+            contentType: "image/png",
+          });
+
+        expect(rejectedRes.status).toBe(413);
+        expect(rejectedRes.body).toEqual({
+          success: false,
+          message: "File size exceeds the maximum allowed limit of 10 MB",
+        });
+        expect(await Project.countDocuments({})).toBe(0);
+
+        process.env.CL_MAX_SIZE = "15";
+
+        const allowedRes = await request(app)
+          .post("/api/v1/projects")
+          .set("Authorization", "Bearer test-secret-token")
+          .field("title", "Allowed Override Project")
+          .field("category", "web")
+          .field("description", "Passes with 15 MB override")
+          .attach("image", oversizedBuffer, {
+            filename: "large.png",
+            contentType: "image/png",
+          });
+
+        expect(allowedRes.status).toBe(201);
+        expect(await Project.countDocuments({})).toBe(1);
+      } finally {
+        if (prevMaxSize === undefined) {
+          delete process.env.CL_MAX_SIZE;
+        } else {
+          process.env.CL_MAX_SIZE = prevMaxSize;
+        }
+      }
+    });
+
+    it("PUT /api/v1/projects/:slug/versions/:versionId unsets version status on '' / null and rejects invalid enums", async () => {
+      const verId = new Types.ObjectId();
+      const proj = await Project.create({
+        title: "Version Status Clear Proj",
+        slug: "ver-status-clear-proj",
+        category: "web",
+        description: "Version status clearing test",
+        image: "https://example.com/banner.png",
+        startDate: new Date("2025-01-01T00:00:00.000Z"),
+        status: "active",
+        versions: [
+          {
+            _id: verId,
+            versionTag: "v1.0.0",
+            releaseDate: new Date("2025-02-01T00:00:00.000Z"),
+            changelog: [],
+            status: "active",
+          },
+        ],
+      });
+
+      const clearEmptyRes = await request(app)
+        .put(`/api/v1/projects/${proj.slug}/versions/${verId}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ status: "" });
+
+      expect(clearEmptyRes.status).toBe(200);
+      expect(clearEmptyRes.body.data.versions[0].status).toBeNull();
+
+      const dbAfterEmpty = await Project.findById(proj._id).lean();
+      expect(dbAfterEmpty?.versions[0].status).toBeUndefined();
+      expect("status" in (dbAfterEmpty?.versions[0] as unknown as Record<string, unknown>)).toBe(false);
+
+      // Re-set to planning, then clear with null
+      const setRes = await request(app)
+        .put(`/api/v1/projects/${proj.slug}/versions/${verId}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ status: "planning" });
+      expect(setRes.status).toBe(200);
+
+      const clearNullRes = await request(app)
+        .put(`/api/v1/projects/${proj.slug}/versions/${verId}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ status: null });
+
+      expect(clearNullRes.status).toBe(200);
+      expect(clearNullRes.body.data.versions[0].status).toBeNull();
+
+      const dbAfterNull = await Project.findById(proj._id).lean();
+      expect(dbAfterNull?.versions[0].status).toBeUndefined();
+
+      // Invalid non-empty status still rejected with 400
+      const invalidRes = await request(app)
+        .put(`/api/v1/projects/${proj.slug}/versions/${verId}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ status: "invalid_status" });
+
+      expect(invalidRes.status).toBe(400);
+      expect(invalidRes.body.message).toMatch(/Invalid version status/i);
+    });
+  });
 });

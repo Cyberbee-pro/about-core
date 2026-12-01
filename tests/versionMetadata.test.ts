@@ -224,22 +224,38 @@ describe("Version Metadata & Shared Contributors Integration Tests", () => {
       expect(existingVersion.socialLinks).toEqual([]);
     });
 
-    it("PUT /api/v1/projects/:slug/versions/:versionId rejects status: '' with 400", async () => {
+    it("PUT /api/v1/projects/:slug/versions/:versionId clears status when sent '' or null", async () => {
+      const existingVersion = {
+        _id: new Types.ObjectId(validVerId1),
+        versionTag: "v1.0.0",
+        status: "active" as string | undefined,
+      };
       const mockProject = {
         _id: "60c72b2f9b1d8b2bad000099",
         slug: "super-app",
-        versions: [{ _id: new Types.ObjectId(validVerId1), versionTag: "v1.0.0", status: "active" }],
+        versions: [existingVersion],
         save: jest.fn().mockResolvedValue(true),
       };
       (Project.findOne as jest.Mock).mockResolvedValue(mockProject);
 
-      const res = await request(app)
+      const resEmpty = await request(app)
         .put(`/api/v1/projects/super-app/versions/${validVerId1}`)
         .set("Authorization", "Bearer test-secret-token")
         .send({ status: "" });
 
-      expect(res.status).toBe(400);
-      expect(res.body.message).toContain("status");
+      expect(resEmpty.status).toBe(200);
+      expect(existingVersion.status).toBeUndefined();
+      expect(resEmpty.body.data.versions[0].status).toBeNull();
+
+      existingVersion.status = "planning";
+      const resNull = await request(app)
+        .put(`/api/v1/projects/super-app/versions/${validVerId1}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ status: null });
+
+      expect(resNull.status).toBe(200);
+      expect(existingVersion.status).toBeUndefined();
+      expect(resNull.body.data.versions[0].status).toBeNull();
     });
 
     it("rejects invalid status value with 400", async () => {
