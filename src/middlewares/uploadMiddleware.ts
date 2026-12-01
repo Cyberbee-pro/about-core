@@ -16,6 +16,7 @@ import {
   sanitizeResumeUrl,
   sanitizeResumePublicId,
 } from "../utils/stringUtils";
+import { parseAndValidateThreeDModel } from "../utils/threeDModel";
 
 export {
   stripExtension,
@@ -66,57 +67,90 @@ const fileFilter = (
   }
 };
 
+export const DEFAULT_MAX_FILE_SIZE_MB = 10;
+
+export const getMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } => {
+  const raw = process.env.CL_MAX_SIZE;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return {
+        maxMb: parsed,
+        maxBytes: Math.floor(parsed * 1024 * 1024),
+      };
+    }
+  }
+  return {
+    maxMb: DEFAULT_MAX_FILE_SIZE_MB,
+    maxBytes: DEFAULT_MAX_FILE_SIZE_MB * 1024 * 1024,
+  };
+};
+
 export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 100 * 1024 * 1024, // 100MB limit for large 3D models or videos
+    fileSize: getMaxFileSizeLimit().maxBytes,
   },
 });
 
-export const projectCreateUploadFields = upload.fields([
+const dynamicFields = (
+  fields: readonly multer.Field[]
+): ((req: Request, res: Response, next: NextFunction) => void) => {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const { maxBytes } = getMaxFileSizeLimit();
+    const instance = multer({
+      storage,
+      fileFilter,
+      limits: { fileSize: maxBytes },
+    });
+    instance.fields(fields)(req, res, next);
+  };
+};
+
+export const projectCreateUploadFields = dynamicFields([
   { name: "image", maxCount: 1 },
   { name: "videoDemo", maxCount: 1 },
   { name: "threeDModel", maxCount: 1 },
   { name: "galleryImages", maxCount: 10 },
 ]);
 
-export const projectUpdateUploadFields = upload.fields([
+export const projectUpdateUploadFields = dynamicFields([
   { name: "image", maxCount: 1 },
   { name: "videoDemo", maxCount: 1 },
   { name: "threeDModel", maxCount: 1 },
 ]);
 
-export const galleryAddUploadFields = upload.fields([
+export const galleryAddUploadFields = dynamicFields([
   { name: "galleryImages", maxCount: 10 },
 ]);
 
-export const galleryItemUpdateUploadFields = upload.fields([
+export const galleryItemUpdateUploadFields = dynamicFields([
   { name: "galleryImage", maxCount: 1 },
 ]);
 
 export const projectUploadFields = projectCreateUploadFields;
 
-export const skillUploadFields = upload.fields([
+export const skillUploadFields = dynamicFields([
   { name: "logoUrl", maxCount: 1 },
 ]);
 
-export const personUploadFields = upload.fields([
+export const personUploadFields = dynamicFields([
   { name: "profilePicUrl", maxCount: 1 },
 ]);
 export const contributorUploadFields = personUploadFields;
 
-export const certificateUploadFields = upload.fields([
+export const certificateUploadFields = dynamicFields([
   { name: "mediaUrl", maxCount: 1 },
 ]);
 
-export const experienceUploadFields = upload.fields([
+export const experienceUploadFields = dynamicFields([
   { name: "iconUrl", maxCount: 1 },
   { name: "mediaUrls", maxCount: 10 },
   { name: "certificateUrls", maxCount: 10 },
 ]);
 
-export const siteConfigUploadFields = upload.fields([
+export const siteConfigUploadFields = dynamicFields([
   { name: "pfp", maxCount: 1 },
   { name: "pfpUrl", maxCount: 1 },
   { name: "image", maxCount: 1 },
@@ -610,6 +644,13 @@ export const processMediaUploads = async (
 
     // 3. Process Raw 3D Model upload (.glb / .gltf)
     if (files.threeDModel && files.threeDModel.length > 0) {
+      const threeDResult = parseAndValidateThreeDModel(req.body.threeDModel);
+      if (threeDResult.error) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: threeDResult.error });
+        return;
+      }
+
       const modelFile = files.threeDModel[0];
       const { folder, base } = resolveFolder("models");
       const publicId = getUniquePublicId(base);
@@ -625,26 +666,12 @@ export const processMediaUploads = async (
         resourceType: "raw",
       });
 
-      let existingThreeDModel: Record<string, unknown> = {};
-      if (typeof req.body.threeDModel === "string") {
-        try {
-          existingThreeDModel = JSON.parse(req.body.threeDModel) as Record<string, unknown>;
-        } catch {
-          existingThreeDModel = {};
-        }
-      } else if (
-        typeof req.body.threeDModel === "object" &&
-        req.body.threeDModel !== null
-      ) {
-        existingThreeDModel = req.body.threeDModel as Record<string, unknown>;
-      }
-
+      const parsedThreeDModel = threeDResult.value ?? {};
       req.body.threeDModel = {
-        ...existingThreeDModel,
+        ...parsedThreeDModel,
         fileUrl: result.secure_url,
-        initialRotation:
-          (existingThreeDModel.initialRotation as [number, number, number]) || [0, 0, 0],
-        enableExplodedView: Boolean(existingThreeDModel.enableExplodedView ?? false),
+        initialRotation: parsedThreeDModel.initialRotation ?? [0, 0, 0],
+        enableExplodedView: parsedThreeDModel.enableExplodedView ?? false,
       };
     }
 

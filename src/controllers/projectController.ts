@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import { FilterQuery, Types } from "mongoose";
 import { escapeRegex, isValidHttpUrl, isHttpUrl, normalizeHttpUrl, parseBooleanField } from "../utils/stringUtils";
+import { parseAndValidateThreeDModel, ParsedThreeDModelValue } from "../utils/threeDModel";
 import { cleanupUploadedVersionMedia } from "../middlewares/uploadMiddleware";
 import {
   Project,
@@ -1190,47 +1191,15 @@ export const createProject = async (
       socialLinks = socialResult.socialLinks || [];
     }
 
-    let threeDModel: any = undefined;
+    let threeDModel: ParsedThreeDModelValue | undefined = undefined;
     if (body.threeDModel !== undefined) {
-      if (body.threeDModel === null || body.threeDModel === "null") {
+      const threeDResult = parseAndValidateThreeDModel(body.threeDModel);
+      if (threeDResult.error) {
         await cleanupUploadedVersionMedia(req);
-        res.status(400).json({ success: false, message: "threeDModel cannot be null" });
+        res.status(400).json({ success: false, message: threeDResult.error });
         return;
       }
-      let parsed3D: any;
-      if (typeof body.threeDModel === "string") {
-        try {
-          parsed3D = JSON.parse(body.threeDModel);
-        } catch {
-          await cleanupUploadedVersionMedia(req);
-          res.status(400).json({ success: false, message: "Invalid JSON format for threeDModel" });
-          return;
-        }
-      } else if (typeof body.threeDModel === "object") {
-        parsed3D = body.threeDModel;
-      } else {
-        await cleanupUploadedVersionMedia(req);
-        res.status(400).json({ success: false, message: "threeDModel must be an object" });
-        return;
-      }
-
-      if (parsed3D === null || typeof parsed3D !== "object" || Array.isArray(parsed3D)) {
-        await cleanupUploadedVersionMedia(req);
-        res.status(400).json({ success: false, message: "threeDModel must be an object" });
-        return;
-      }
-
-      if (parsed3D.fileUrl !== undefined && parsed3D.fileUrl !== null && parsed3D.fileUrl !== "") {
-        if (typeof parsed3D.fileUrl !== "string" || !isValidHttpUrl(parsed3D.fileUrl)) {
-          await cleanupUploadedVersionMedia(req);
-          res.status(400).json({
-            success: false,
-            message: "threeDModel.fileUrl must be a valid http or https URL",
-          });
-          return;
-        }
-      }
-      threeDModel = parsed3D;
+      threeDModel = threeDResult.value;
     }
 
     let skills: Types.ObjectId[] = [];
@@ -1436,7 +1405,15 @@ export const updateProject = async (
     }
 
     const body = req.body as Record<string, unknown>;
-    const updatePayload: Partial<IProject> = {};
+    const updatePayload: Record<string, unknown> = {};
+    const unsetPayload: Record<string, 1> = {};
+    let cachedExistingProject: IProject | null | undefined = undefined;
+    const getExistingProject = async (): Promise<IProject | null> => {
+      if (cachedExistingProject === undefined) {
+        cachedExistingProject = await Project.findById(id);
+      }
+      return cachedExistingProject ?? null;
+    };
 
     if (typeof body.title === "string") updatePayload.title = body.title.trim();
     if (typeof body.slug === "string") updatePayload.slug = body.slug.toLowerCase().trim();
@@ -1451,6 +1428,7 @@ export const updateProject = async (
     if (typeof body.image === "string") {
       if (body.image.trim() !== "") {
         if (!isValidHttpUrl(body.image)) {
+          await cleanupUploadedVersionMedia(req);
           res.status(400).json({ success: false, message: "image must be a valid http or https URL" });
           return;
         }
@@ -1459,9 +1437,10 @@ export const updateProject = async (
     }
     if (body.videoDemo !== undefined) {
       if (body.videoDemo === null || (typeof body.videoDemo === "string" && body.videoDemo.trim() === "")) {
-        updatePayload.videoDemo = null as unknown as string;
+        updatePayload.videoDemo = null;
       } else if (typeof body.videoDemo === "string") {
         if (!isValidHttpUrl(body.videoDemo)) {
+          await cleanupUploadedVersionMedia(req);
           res.status(400).json({ success: false, message: "videoDemo must be a valid http or https URL" });
           return;
         }
@@ -1470,9 +1449,10 @@ export const updateProject = async (
     }
     if (body.deployedLink !== undefined) {
       if (body.deployedLink === null || (typeof body.deployedLink === "string" && body.deployedLink.trim() === "")) {
-        updatePayload.deployedLink = null as unknown as string;
+        updatePayload.deployedLink = null;
       } else if (typeof body.deployedLink === "string") {
         if (!isValidHttpUrl(body.deployedLink)) {
+          await cleanupUploadedVersionMedia(req);
           res.status(400).json({ success: false, message: "deployedLink must be a valid http or https URL" });
           return;
         }
@@ -1481,18 +1461,85 @@ export const updateProject = async (
     }
     if (body.githubLink !== undefined) {
       if (body.githubLink === null || (typeof body.githubLink === "string" && body.githubLink.trim() === "")) {
-        updatePayload.githubLink = null as unknown as string;
+        updatePayload.githubLink = null;
       } else if (typeof body.githubLink === "string") {
         if (!isValidHttpUrl(body.githubLink)) {
+          await cleanupUploadedVersionMedia(req);
           res.status(400).json({ success: false, message: "githubLink must be a valid http or https URL" });
           return;
         }
         updatePayload.githubLink = body.githubLink.trim();
       }
     }
-    if (body.startDate) updatePayload.startDate = new Date(body.startDate as string);
+    let parsedStartDate: Date | undefined = undefined;
+    if (body.startDate !== undefined) {
+      if (typeof body.startDate !== "string" || body.startDate.trim() === "") {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: "Invalid startDate format" });
+        return;
+      }
+      const d = new Date(body.startDate.trim());
+      if (isNaN(d.getTime())) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: "Invalid startDate format" });
+        return;
+      }
+      parsedStartDate = d;
+      updatePayload.startDate = parsedStartDate;
+    }
+
+    let parsedEndDate: Date | undefined = undefined;
+    let isUnsettingEndDate = false;
     if (body.endDate !== undefined) {
-      updatePayload.endDate = body.endDate ? new Date(body.endDate as string) : undefined;
+      if (body.endDate === null || (typeof body.endDate === "string" && body.endDate.trim() === "")) {
+        unsetPayload.endDate = 1;
+        isUnsettingEndDate = true;
+      } else if (typeof body.endDate !== "string") {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: "Invalid endDate format" });
+        return;
+      } else {
+        const d = new Date(body.endDate.trim());
+        if (isNaN(d.getTime())) {
+          await cleanupUploadedVersionMedia(req);
+          res.status(400).json({ success: false, message: "Invalid endDate format" });
+          return;
+        }
+        parsedEndDate = d;
+        updatePayload.endDate = parsedEndDate;
+      }
+    }
+
+    if (parsedStartDate !== undefined || parsedEndDate !== undefined) {
+      let effectiveStartDate: Date | undefined = parsedStartDate;
+      let effectiveEndDate: Date | undefined = isUnsettingEndDate ? undefined : parsedEndDate;
+
+      if (!effectiveStartDate || (!isUnsettingEndDate && effectiveEndDate === undefined)) {
+        const existingProject = await getExistingProject();
+        if (!existingProject) {
+          await cleanupUploadedVersionMedia(req);
+          res.status(404).json({
+            success: false,
+            message: `Project not found with id: ${id}`,
+          });
+          return;
+        }
+        if (!effectiveStartDate) {
+          effectiveStartDate = existingProject.startDate;
+        }
+        if (!isUnsettingEndDate && effectiveEndDate === undefined) {
+          effectiveEndDate = existingProject.endDate;
+        }
+      }
+
+      if (effectiveStartDate && effectiveEndDate && effectiveEndDate < effectiveStartDate) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({
+          success: false,
+          message: "endDate cannot be earlier than startDate",
+        });
+        return;
+      }
     }
 
     if (body.tags !== undefined) {
@@ -1510,6 +1557,7 @@ export const updateProject = async (
     if (body.contributors !== undefined) {
       const cRes = await parseAndValidateContributors(body.contributors);
       if (cRes.error) {
+        await cleanupUploadedVersionMedia(req);
         res.status(400).json({ success: false, message: cRes.error });
         return;
       }
@@ -1518,43 +1566,31 @@ export const updateProject = async (
     if (body.socialLinks !== undefined) {
       const sRes = parseAndValidateSocialLinks(body.socialLinks);
       if (sRes.error) {
+        await cleanupUploadedVersionMedia(req);
         res.status(400).json({ success: false, message: sRes.error });
         return;
       }
       updatePayload.socialLinks = sRes.socialLinks;
     }
     if (body.threeDModel !== undefined) {
-      if (body.threeDModel === null || body.threeDModel === "null") {
-        res.status(400).json({ success: false, message: "threeDModel cannot be null" });
+      const threeDResult = parseAndValidateThreeDModel(body.threeDModel);
+      if (threeDResult.error) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: threeDResult.error });
         return;
       }
-      let parsed3D: any;
-      if (typeof body.threeDModel === "string") {
-        try {
-          parsed3D = JSON.parse(body.threeDModel);
-        } catch {
-          res.status(400).json({ success: false, message: "Invalid JSON format for threeDModel" });
-          return;
+      if (threeDResult.value !== undefined) {
+        const validated3D = threeDResult.value;
+        if (validated3D.fileUrl !== undefined) {
+          updatePayload["threeDModel.fileUrl"] = validated3D.fileUrl;
         }
-      } else if (typeof body.threeDModel === "object") {
-        parsed3D = body.threeDModel;
-      } else {
-        res.status(400).json({ success: false, message: "threeDModel must be an object" });
-        return;
-      }
-
-      if (parsed3D === null || typeof parsed3D !== "object" || Array.isArray(parsed3D)) {
-        res.status(400).json({ success: false, message: "threeDModel must be an object" });
-        return;
-      }
-
-      if (parsed3D.fileUrl !== undefined && parsed3D.fileUrl !== null && parsed3D.fileUrl !== "") {
-        if (typeof parsed3D.fileUrl !== "string" || !isValidHttpUrl(parsed3D.fileUrl)) {
-          res.status(400).json({ success: false, message: "threeDModel.fileUrl must be a valid http or https URL" });
-          return;
+        if (validated3D.initialRotation !== undefined) {
+          updatePayload["threeDModel.initialRotation"] = validated3D.initialRotation;
+        }
+        if (validated3D.enableExplodedView !== undefined) {
+          updatePayload["threeDModel.enableExplodedView"] = validated3D.enableExplodedView;
         }
       }
-      updatePayload.threeDModel = parsed3D;
     }
     if (body.skills !== undefined) {
       if (typeof body.skills === "string") {
@@ -1599,7 +1635,7 @@ export const updateProject = async (
     }
 
     if (body.host !== undefined || body.hostedBy !== undefined) {
-      const existingProject = await Project.findById(id);
+      const existingProject = await getExistingProject();
       if (!existingProject) {
         await cleanupUploadedVersionMedia(req);
         res.status(404).json({
@@ -1703,10 +1739,17 @@ export const updateProject = async (
     }
 
     // Ensure gallery and versions are NEVER modified by project PUT
-    delete (updatePayload as Record<string, unknown>).gallery;
-    delete (updatePayload as Record<string, unknown>).versions;
+    delete updatePayload.gallery;
+    delete updatePayload.versions;
 
-    const updatedProject = await Project.findByIdAndUpdate(id, updatePayload, {
+    const updateQuery: Record<string, unknown> = {
+      ...updatePayload,
+    };
+    if (Object.keys(unsetPayload).length > 0) {
+      updateQuery.$unset = unsetPayload;
+    }
+
+    const updatedProject = await Project.findByIdAndUpdate(id, updateQuery, {
       new: true,
       runValidators: true,
     });
@@ -2238,7 +2281,7 @@ interface UpdateProjectVersionInput {
   threeDFileUrl?: string;
   threeDModel?: { fileUrl?: string } | string;
   isLatest?: boolean | string;
-  status?: string;
+  status?: string | null;
   startDate?: string | Date;
   endDate?: string | Date;
   deployedLink?: string;
@@ -2484,25 +2527,28 @@ export const updateProjectVersion = async (
 
     // 9. Update status
     if (body.status !== undefined) {
-      if (typeof body.status === "string" && body.status.trim() === "") {
+      if (body.status === null || (typeof body.status === "string" && body.status.trim() === "")) {
+        version.status = undefined;
+      } else if (typeof body.status !== "string") {
         await cleanupUploadedVersionMedia(req);
         res.status(400).json({
           success: false,
-          message: "Version status cannot be empty",
+          message: "Invalid version status: must be a string",
         });
         return;
+      } else {
+        const statusStr = body.status.trim();
+        const validStatuses: ProjectStatus[] = ["invisible", "planning", "work_in_progress", "delay_hold", "active"];
+        if (!validStatuses.includes(statusStr as ProjectStatus)) {
+          await cleanupUploadedVersionMedia(req);
+          res.status(400).json({
+            success: false,
+            message: `Invalid version status: '${statusStr}'. Allowed values are: ${validStatuses.join(", ")}`,
+          });
+          return;
+        }
+        version.status = statusStr as ProjectStatus;
       }
-      const statusStr = String(body.status).trim();
-      const validStatuses: ProjectStatus[] = ["invisible", "planning", "work_in_progress", "delay_hold", "active"];
-      if (!validStatuses.includes(statusStr as ProjectStatus)) {
-        await cleanupUploadedVersionMedia(req);
-        res.status(400).json({
-          success: false,
-          message: `Invalid version status: '${statusStr}'. Allowed values are: ${validStatuses.join(", ")}`,
-        });
-        return;
-      }
-      version.status = statusStr as ProjectStatus;
     }
 
     // 10. Update startDate and endDate

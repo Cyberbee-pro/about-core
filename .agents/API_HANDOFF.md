@@ -328,7 +328,8 @@ HTTP Request
 - **Behavior**: Partial update of supplied fields.
   - `host` & `hostedBy`: Switching `host` to `"self"` automatically clears `hostedBy` to `[]`. Setting `host` to `"people"` requires non-empty `hostedBy`. Supplying `hostedBy` while stored `host` is `"self"` returns `400 Bad Request`.
   - `forkedFrom`: Validates http/https (max 2048 chars); empty string `""` or `null` clears to `null`; omitted leaves unchanged.
-  - Empty string for `endDate` clears the date.
+  - `endDate`: Empty string `""` or `null` unsets `endDate` from the project document (`$unset`); non-empty dates are validated and must not be earlier than `startDate` (`400 Bad Request` — also enforced when updating `startDate` alone while an `endDate` is stored).
+  - `threeDModel`: Partial settings updates (`initialRotation` `[x, y, z]` finite numbers and `enableExplodedView` boolean/`"true"`/`"false"`) merge cleanly without wiping an existing `threeDModel.fileUrl` when no new `.glb`/`.gltf` file is uploaded. Blank `""` is ignored as not provided; `null` or `"null"` returns `400 Bad Request`.
 - **Gallery Invariant**: `PUT /api/v1/projects/:id` must **NOT** change `gallery` (the field is ignored if sent) so a general project edit can never overwrite gallery items.
 - **Versions Invariant**: `PUT /api/v1/projects/:id` must **NOT** change `versions` (the field is ignored if sent); stored project versions remain unchanged. Version modifications must be performed through the dedicated version endpoints (`POST/PUT/DELETE /api/v1/projects/:slug/versions...`).
 - **Response**: `200 OK`
@@ -406,7 +407,7 @@ HTTP Request
   - `videoDemo` (optional string URL or file upload): Empty string `""` clears URL in document (Cloudinary asset retained).
   - `threeDFileUrl` (optional string URL or file upload on `threeDModel`): Empty string `""` clears URL in document (Cloudinary asset retained).
   - `isLatest` (optional boolean or `"true"`/`"false"`): If `true`, resets `isLatest: false` on all other versions of the project. If `false` on current latest, allowed and leaves project without a latest version.
-  - `status` (optional enum: `"invisible"` | `"planning"` | `"work_in_progress"` | `"delay_hold"` | `"active"`): Cannot be cleared (empty string `""` is a 400).
+  - `status` (optional enum: `"invisible"` | `"planning"` | `"work_in_progress"` | `"delay_hold"` | `"active"` | `""` | `null`): Empty string `""` or `null` unsets `version.status` (returns `null` in formatted responses); invalid non-empty enum values return `400 Bad Request`.
   - `startDate` (optional Date/ISO string): Validated date; empty string `""` clears the field.
   - `endDate` (optional Date/ISO string): Validated date; cannot be earlier than `startDate` (checked against stored date if only one sent); empty string `""` clears the field.
   - `deployedLink` (optional string): Valid http/https URL; empty string `""` clears the field.
@@ -472,7 +473,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 #### Upload Limits & Storage Constraints
 - **MIME Types**: Images only (`image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`, `image/svg+xml`). Videos, 3D GLB models, or any non-image files return `400 Bad Request` with immediate rollback.
-- **File Size**: Max 100 MB per file.
+- **File Size**: Configurable via `CL_MAX_SIZE` environment variable in MB (defaults to `10` MB / `10485760` bytes per file when unset or invalid). Oversized uploads return `413 Payload Too Large`.
 - **Batch Size**: Max 10 files per request.
 - **Item Limit**: Max 30 gallery items per project and max 30 gallery items per version. Requests that would exceed 30 items return `400 Bad Request`, reject the mutation, and roll back any uploaded Cloudinary assets.
 - **Rollback Guarantee**: In any failed request (`400`, `404`, `409`, `500`, limit exceeded), uploaded Cloudinary files are destroyed with `{ resource_type: "image" }`. On success, no assets are destroyed. Deleting or replacing gallery items retains the Cloudinary assets.
@@ -1440,6 +1441,7 @@ export interface IPerson {
 | `403 Forbidden` | Origin Forbidden | Request origin not allowed by CORS policy. |
 | `404 Not Found` | Not Found | Route does not exist; resource ID does not exist; project slug not found; unauthenticated attempt to read an `invisible` project. |
 | `409 Conflict` | Duplicate Key | Duplicate project slug; duplicate skill name; duplicate cert title; duplicate achievement title; duplicate experience organization; attempting to `POST /api/v1/config` when config already exists. |
+| `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
 | `500 Server Error` | Server Fault | Unconfigured `ADMIN_SECRET`; database connection failure; unhandled controller crash. |
 
 ---
