@@ -1,10 +1,11 @@
 import { Request, Response, NextFunction } from "express";
-import { cleanupUploadedVersionMedia } from "./uploadMiddleware";
+import { cleanupUploadedVersionMedia, getMaxFileSizeLimit } from "./uploadMiddleware";
 
 export interface CustomError extends Error {
   statusCode?: number;
+  http_code?: number;
   errors?: Record<string, unknown>;
-  code?: number;
+  code?: number | string;
 }
 
 export const notFoundMiddleware = (
@@ -34,6 +35,9 @@ export const errorMiddleware = async (
   let message = "Internal Server Error";
   let errors: Record<string, unknown> | undefined;
 
+  const { maxMb } = getMaxFileSizeLimit();
+  const limitExceededMessage = `File size exceeds the maximum allowed limit of ${maxMb} MB`;
+
   if (err instanceof Error) {
     const customErr = err as CustomError;
     message = customErr.message || message;
@@ -42,7 +46,18 @@ export const errorMiddleware = async (
     if (typeof customErr.statusCode === "number") {
       statusCode = customErr.statusCode;
     } else if (customErr.name === "MulterError") {
-      statusCode = 400;
+      if (customErr.code === "LIMIT_FILE_SIZE") {
+        statusCode = 413;
+        message = limitExceededMessage;
+      } else {
+        statusCode = 400;
+      }
+    } else if (
+      customErr.http_code === 413 ||
+      /file size too large/i.test(message)
+    ) {
+      statusCode = 413;
+      message = limitExceededMessage;
     } else if (typeof customErr.message === "string" && customErr.message.startsWith("Unsupported file type")) {
       statusCode = 400;
     } else if (customErr.message === "Not allowed by CORS") {
@@ -74,6 +89,10 @@ export const errorMiddleware = async (
     }
     if (typeof errObj.stack === "string") {
       res.locals.errorStack = errObj.stack;
+    }
+    if (errObj.http_code === 413 || /file size too large/i.test(message)) {
+      statusCode = 413;
+      message = limitExceededMessage;
     }
   } else if (typeof err === "string") {
     message = err;

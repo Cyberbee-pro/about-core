@@ -15,6 +15,7 @@ import {
   sanitizeResumeFilename,
   sanitizeResumeUrl,
   sanitizeResumePublicId,
+  parseBooleanField,
 } from "../utils/stringUtils";
 
 export {
@@ -66,57 +67,90 @@ const fileFilter = (
   }
 };
 
+export const DEFAULT_MAX_FILE_SIZE_MB = 10;
+
+export const getMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } => {
+  const raw = process.env.CL_MAX_SIZE;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return {
+        maxMb: parsed,
+        maxBytes: Math.floor(parsed * 1024 * 1024),
+      };
+    }
+  }
+  return {
+    maxMb: DEFAULT_MAX_FILE_SIZE_MB,
+    maxBytes: DEFAULT_MAX_FILE_SIZE_MB * 1024 * 1024,
+  };
+};
+
 export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 100 * 1024 * 1024, // 100MB limit for large 3D models or videos
+    fileSize: getMaxFileSizeLimit().maxBytes,
   },
 });
 
-export const projectCreateUploadFields = upload.fields([
+const dynamicFields = (
+  fields: readonly multer.Field[]
+): ((req: Request, res: Response, next: NextFunction) => void) => {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const { maxBytes } = getMaxFileSizeLimit();
+    const instance = multer({
+      storage,
+      fileFilter,
+      limits: { fileSize: maxBytes },
+    });
+    instance.fields(fields)(req, res, next);
+  };
+};
+
+export const projectCreateUploadFields = dynamicFields([
   { name: "image", maxCount: 1 },
   { name: "videoDemo", maxCount: 1 },
   { name: "threeDModel", maxCount: 1 },
   { name: "galleryImages", maxCount: 10 },
 ]);
 
-export const projectUpdateUploadFields = upload.fields([
+export const projectUpdateUploadFields = dynamicFields([
   { name: "image", maxCount: 1 },
   { name: "videoDemo", maxCount: 1 },
   { name: "threeDModel", maxCount: 1 },
 ]);
 
-export const galleryAddUploadFields = upload.fields([
+export const galleryAddUploadFields = dynamicFields([
   { name: "galleryImages", maxCount: 10 },
 ]);
 
-export const galleryItemUpdateUploadFields = upload.fields([
+export const galleryItemUpdateUploadFields = dynamicFields([
   { name: "galleryImage", maxCount: 1 },
 ]);
 
 export const projectUploadFields = projectCreateUploadFields;
 
-export const skillUploadFields = upload.fields([
+export const skillUploadFields = dynamicFields([
   { name: "logoUrl", maxCount: 1 },
 ]);
 
-export const personUploadFields = upload.fields([
+export const personUploadFields = dynamicFields([
   { name: "profilePicUrl", maxCount: 1 },
 ]);
 export const contributorUploadFields = personUploadFields;
 
-export const certificateUploadFields = upload.fields([
+export const certificateUploadFields = dynamicFields([
   { name: "mediaUrl", maxCount: 1 },
 ]);
 
-export const experienceUploadFields = upload.fields([
+export const experienceUploadFields = dynamicFields([
   { name: "iconUrl", maxCount: 1 },
   { name: "mediaUrls", maxCount: 10 },
   { name: "certificateUrls", maxCount: 10 },
 ]);
 
-export const siteConfigUploadFields = upload.fields([
+export const siteConfigUploadFields = dynamicFields([
   { name: "pfp", maxCount: 1 },
   { name: "pfpUrl", maxCount: 1 },
   { name: "image", maxCount: 1 },
@@ -627,16 +661,58 @@ export const processMediaUploads = async (
 
       let existingThreeDModel: Record<string, unknown> = {};
       if (typeof req.body.threeDModel === "string") {
-        try {
-          existingThreeDModel = JSON.parse(req.body.threeDModel) as Record<string, unknown>;
-        } catch {
-          existingThreeDModel = {};
+        if (req.body.threeDModel.trim() !== "") {
+          try {
+            const parsed = JSON.parse(req.body.threeDModel) as unknown;
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+              existingThreeDModel = parsed as Record<string, unknown>;
+            } else {
+              await cleanupUploadedVersionMedia(req);
+              res.status(400).json({ success: false, message: "threeDModel must be an object" });
+              return;
+            }
+          } catch {
+            await cleanupUploadedVersionMedia(req);
+            res.status(400).json({ success: false, message: "Invalid JSON format for threeDModel" });
+            return;
+          }
         }
       } else if (
         typeof req.body.threeDModel === "object" &&
-        req.body.threeDModel !== null
+        req.body.threeDModel !== null &&
+        !Array.isArray(req.body.threeDModel)
       ) {
         existingThreeDModel = req.body.threeDModel as Record<string, unknown>;
+      }
+
+      let enableExplodedView = false;
+      if (existingThreeDModel.enableExplodedView !== undefined) {
+        const parsedExploded = parseBooleanField(
+          existingThreeDModel.enableExplodedView,
+          "threeDModel.enableExplodedView"
+        );
+        if (parsedExploded.error) {
+          await cleanupUploadedVersionMedia(req);
+          res.status(400).json({ success: false, message: parsedExploded.error });
+          return;
+        }
+        enableExplodedView = parsedExploded.value ?? false;
+      }
+
+      if (existingThreeDModel.initialRotation !== undefined) {
+        const rot = existingThreeDModel.initialRotation;
+        if (
+          !Array.isArray(rot) ||
+          rot.length !== 3 ||
+          !rot.every((n) => typeof n === "number" && Number.isFinite(n))
+        ) {
+          await cleanupUploadedVersionMedia(req);
+          res.status(400).json({
+            success: false,
+            message: "threeDModel.initialRotation must be an array of 3 finite numbers",
+          });
+          return;
+        }
       }
 
       req.body.threeDModel = {
@@ -644,7 +720,7 @@ export const processMediaUploads = async (
         fileUrl: result.secure_url,
         initialRotation:
           (existingThreeDModel.initialRotation as [number, number, number]) || [0, 0, 0],
-        enableExplodedView: Boolean(existingThreeDModel.enableExplodedView ?? false),
+        enableExplodedView,
       };
     }
 
