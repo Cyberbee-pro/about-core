@@ -15,8 +15,8 @@ import {
   sanitizeResumeFilename,
   sanitizeResumeUrl,
   sanitizeResumePublicId,
-  parseBooleanField,
 } from "../utils/stringUtils";
+import { parseAndValidateThreeDModel } from "../utils/threeDModel";
 
 export {
   stripExtension,
@@ -644,6 +644,13 @@ export const processMediaUploads = async (
 
     // 3. Process Raw 3D Model upload (.glb / .gltf)
     if (files.threeDModel && files.threeDModel.length > 0) {
+      const threeDResult = parseAndValidateThreeDModel(req.body.threeDModel);
+      if (threeDResult.error) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: threeDResult.error });
+        return;
+      }
+
       const modelFile = files.threeDModel[0];
       const { folder, base } = resolveFolder("models");
       const publicId = getUniquePublicId(base);
@@ -659,68 +666,12 @@ export const processMediaUploads = async (
         resourceType: "raw",
       });
 
-      let existingThreeDModel: Record<string, unknown> = {};
-      if (typeof req.body.threeDModel === "string") {
-        if (req.body.threeDModel.trim() !== "") {
-          try {
-            const parsed = JSON.parse(req.body.threeDModel) as unknown;
-            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-              existingThreeDModel = parsed as Record<string, unknown>;
-            } else {
-              await cleanupUploadedVersionMedia(req);
-              res.status(400).json({ success: false, message: "threeDModel must be an object" });
-              return;
-            }
-          } catch {
-            await cleanupUploadedVersionMedia(req);
-            res.status(400).json({ success: false, message: "Invalid JSON format for threeDModel" });
-            return;
-          }
-        }
-      } else if (
-        typeof req.body.threeDModel === "object" &&
-        req.body.threeDModel !== null &&
-        !Array.isArray(req.body.threeDModel)
-      ) {
-        existingThreeDModel = req.body.threeDModel as Record<string, unknown>;
-      }
-
-      let enableExplodedView = false;
-      if (existingThreeDModel.enableExplodedView !== undefined) {
-        const parsedExploded = parseBooleanField(
-          existingThreeDModel.enableExplodedView,
-          "threeDModel.enableExplodedView"
-        );
-        if (parsedExploded.error) {
-          await cleanupUploadedVersionMedia(req);
-          res.status(400).json({ success: false, message: parsedExploded.error });
-          return;
-        }
-        enableExplodedView = parsedExploded.value ?? false;
-      }
-
-      if (existingThreeDModel.initialRotation !== undefined) {
-        const rot = existingThreeDModel.initialRotation;
-        if (
-          !Array.isArray(rot) ||
-          rot.length !== 3 ||
-          !rot.every((n) => typeof n === "number" && Number.isFinite(n))
-        ) {
-          await cleanupUploadedVersionMedia(req);
-          res.status(400).json({
-            success: false,
-            message: "threeDModel.initialRotation must be an array of 3 finite numbers",
-          });
-          return;
-        }
-      }
-
+      const parsedThreeDModel = threeDResult.value ?? {};
       req.body.threeDModel = {
-        ...existingThreeDModel,
+        ...parsedThreeDModel,
         fileUrl: result.secure_url,
-        initialRotation:
-          (existingThreeDModel.initialRotation as [number, number, number]) || [0, 0, 0],
-        enableExplodedView,
+        initialRotation: parsedThreeDModel.initialRotation ?? [0, 0, 0],
+        enableExplodedView: parsedThreeDModel.enableExplodedView ?? false,
       };
     }
 

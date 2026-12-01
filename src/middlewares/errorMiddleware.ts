@@ -8,6 +8,29 @@ export interface CustomError extends Error {
   code?: number | string;
 }
 
+function formatCloudinarySizeMessage(rawMessage: string): string {
+  const match = rawMessage.match(/maximum\s+is\s+(\d+)/i);
+  if (match) {
+    const maxBytes = Number(match[1]);
+    if (Number.isFinite(maxBytes) && maxBytes > 0) {
+      const mb = maxBytes / (1024 * 1024);
+      const mbText = Number.isInteger(mb) ? String(mb) : String(Number(mb.toFixed(2)));
+      return `Cloudinary rejected upload: File size too large. Maximum is ${mbText} MB.`;
+    }
+  }
+  const trimmed = rawMessage.trim();
+  if (!trimmed) {
+    return "Cloudinary rejected upload: File size too large.";
+  }
+  return /^cloudinary\b/i.test(trimmed)
+    ? trimmed
+    : `Cloudinary rejected upload: ${trimmed}`;
+}
+
+function isCloudinarySizeError(httpCode: unknown, rawMessage: string): boolean {
+  return httpCode === 413 || /file size too large/i.test(rawMessage);
+}
+
 export const notFoundMiddleware = (
   req: Request,
   res: Response,
@@ -43,21 +66,18 @@ export const errorMiddleware = async (
     message = customErr.message || message;
     res.locals.errorStack = customErr.stack;
 
-    if (typeof customErr.statusCode === "number") {
-      statusCode = customErr.statusCode;
-    } else if (customErr.name === "MulterError") {
+    if (customErr.name === "MulterError") {
       if (customErr.code === "LIMIT_FILE_SIZE") {
         statusCode = 413;
         message = limitExceededMessage;
       } else {
         statusCode = 400;
       }
-    } else if (
-      customErr.http_code === 413 ||
-      /file size too large/i.test(message)
-    ) {
+    } else if (isCloudinarySizeError(customErr.http_code ?? customErr.statusCode, message)) {
       statusCode = 413;
-      message = limitExceededMessage;
+      message = formatCloudinarySizeMessage(message);
+    } else if (typeof customErr.statusCode === "number") {
+      statusCode = customErr.statusCode;
     } else if (typeof customErr.message === "string" && customErr.message.startsWith("Unsupported file type")) {
       statusCode = 400;
     } else if (customErr.message === "Not allowed by CORS") {
@@ -90,9 +110,9 @@ export const errorMiddleware = async (
     if (typeof errObj.stack === "string") {
       res.locals.errorStack = errObj.stack;
     }
-    if (errObj.http_code === 413 || /file size too large/i.test(message)) {
+    if (isCloudinarySizeError(errObj.http_code ?? errObj.statusCode, message)) {
       statusCode = 413;
-      message = limitExceededMessage;
+      message = formatCloudinarySizeMessage(message);
     }
   } else if (typeof err === "string") {
     message = err;

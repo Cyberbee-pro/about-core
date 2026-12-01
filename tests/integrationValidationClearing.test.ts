@@ -4,6 +4,7 @@ process.env.NODE_ENV = "test";
 
 const mockUploadCalls: any[] = [];
 const mockDestroy = jest.fn().mockResolvedValue({ result: "ok" });
+let nextUploadStreamError: unknown = null;
 
 jest.mock("@/config/cloudinary", () => {
   const search = {
@@ -15,17 +16,25 @@ jest.mock("@/config/cloudinary", () => {
     destroy: mockDestroy,
     upload_stream: (options: any, callback: any): Writable => {
       mockUploadCalls.push(options);
+      const errToReturn = nextUploadStreamError;
+      if (errToReturn !== null) {
+        nextUploadStreamError = null;
+      }
       const writable = new Writable({
         write(_chunk, _encoding, next) {
           next();
         },
       });
-      process.nextTick(() =>
+      process.nextTick(() => {
+        if (errToReturn !== null) {
+          callback(errToReturn);
+          return;
+        }
         callback(null, {
           secure_url: `https://res.cloudinary.com/demo/${options.resource_type || "image"}/${options.folder}/${options.public_id || "file"}`,
           public_id: options.public_id ? `${options.folder}/${options.public_id}` : "test_id",
-        })
-      );
+        });
+      });
       return writable;
     },
   };
@@ -66,6 +75,7 @@ describe("In-Memory MongoDB Integration & Clearing Tests", () => {
   beforeEach(async () => {
     mockUploadCalls.length = 0;
     mockDestroy.mockClear();
+    nextUploadStreamError = null;
     const collections = mongoose.connection.collections;
     for (const key in collections) {
       await collections[key].deleteMany({});
@@ -920,6 +930,170 @@ describe("In-Memory MongoDB Integration & Clearing Tests", () => {
 
       expect(invalidRes.status).toBe(400);
       expect(invalidRes.body.message).toMatch(/Invalid version status/i);
+    });
+
+    it("surfaces Cloudinary 413 provider size limit separately from CL_MAX_SIZE Multer 413", async () => {
+      const prevMaxSize = process.env.CL_MAX_SIZE;
+      const twelveMbBuffer = Buffer.alloc(12 * 1024 * 1024, 1);
+
+      try {
+        process.env.CL_MAX_SIZE = "20";
+        nextUploadStreamError = {
+          message: "File size too large. Got 12582912. Maximum is 10485760.",
+          http_code: 413,
+        };
+
+        const res = await request(app)
+          .post("/api/v1/projects")
+          .set("Authorization", "Bearer test-secret-token")
+          .field("title", "Cloudinary Cap Project")
+          .field("category", "web")
+          .field("description", "Passes Multer 20 MB cap, rejected by Cloudinary 10 MB cap")
+          .attach("image", twelveMbBuffer, {
+            filename: "12mb.png",
+            contentType: "image/png",
+          });
+
+        expect(res.status).toBe(413);
+        expect(res.body.success).toBe(false);
+        expect(res.body.message).not.toContain("20 MB");
+        expect(res.body.message).toBe(
+          "Cloudinary rejected upload: File size too large. Maximum is 10 MB."
+        );
+        expect(await Project.countDocuments({})).toBe(0);
+      } finally {
+        if (prevMaxSize === undefined) {
+          delete process.env.CL_MAX_SIZE;
+        } else {
+          process.env.CL_MAX_SIZE = prevMaxSize;
+        }
+      }
+    });
+
+    it("handles threeDModel '' and 'null' consistently with and without a .glb upload", async () => {
+      const existingUrl = "https://res.cloudinary.com/demo/raw/upload/v1/existing-model";
+      const proj = await Project.create({
+        title: "3D Consistency Project",
+        slug: "3d-consistency-project",
+        category: "graphics",
+        description: "3D consistency test",
+        image: "https://example.com/banner.png",
+        startDate: new Date("2025-01-01T00:00:00.000Z"),
+        status: "active",
+        threeDModel: {
+          fileUrl: existingUrl,
+          initialRotation: [0.1, 0.2, 0.3],
+          enableExplodedView: true,
+        },
+      });
+
+      // Blank threeDModel without .glb file leaves existing threeDModel untouched
+      const blankNoFileRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .field("threeDModel", "");
+
+      expect(blankNoFileRes.status).toBe(200);
+      const afterBlankNoFile = await Project.findById(proj._id).lean();
+      expect(afterBlankNoFile?.threeDModel).toEqual({
+        fileUrl: existingUrl,
+        initialRotation: [0.1, 0.2, 0.3],
+        enableExplodedView: true,
+      });
+
+      // "null" without .glb file returns unified 400
+      const nullNoFileRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .field("threeDModel", "null");
+
+      expect(nullNoFileRes.status).toBe(400);
+      expect(nullNoFileRes.body.message).toBe("threeDModel must be an object (cannot be null)");
+
+      // "null" WITH .glb file fails with unified 400 BEFORE uploading to Cloudinary
+      mockUploadCalls.length = 0;
+      const nullWithFileRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .field("threeDModel", "null")
+        .attach("threeDModel", Buffer.from("fake-glb"), {
+          filename: "model.glb",
+          contentType: "model/gltf-binary",
+        });
+
+      expect(nullWithFileRes.status).toBe(400);
+      expect(nullWithFileRes.body.message).toBe("threeDModel must be an object (cannot be null)");
+      expect(mockUploadCalls.some((c) => c.resource_type === "raw")).toBe(false);
+
+      // Blank threeDModel WITH .glb file succeeds and applies default metadata
+      const blankWithFileRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .field("threeDModel", "")
+        .attach("threeDModel", Buffer.from("fake-glb"), {
+          filename: "model.glb",
+          contentType: "model/gltf-binary",
+        });
+
+      expect(blankWithFileRes.status).toBe(200);
+      const afterBlankWithFile = await Project.findById(proj._id).lean();
+      expect(afterBlankWithFile?.threeDModel?.fileUrl).toContain(
+        "https://res.cloudinary.com/demo/raw/"
+      );
+      expect(afterBlankWithFile?.threeDModel?.initialRotation).toEqual([0, 0, 0]);
+      expect(afterBlankWithFile?.threeDModel?.enableExplodedView).toBe(false);
+    });
+
+    it("rejects startDate-only PUT when startDate > stored endDate and allows valid or endDate-clearing updates", async () => {
+      const proj = await Project.create({
+        title: "StartDate Ordering Project",
+        slug: "startdate-ordering-project",
+        category: "web",
+        description: "StartDate vs endDate ordering test",
+        image: "https://example.com/banner.png",
+        startDate: new Date("2025-01-01T00:00:00.000Z"),
+        endDate: new Date("2025-06-01T00:00:00.000Z"),
+        status: "active",
+      });
+
+      const rejectedRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({ startDate: "2026-01-01T00:00:00.000Z" });
+
+      expect(rejectedRes.status).toBe(400);
+      expect(rejectedRes.body.message).toMatch(/endDate cannot be earlier than startDate/i);
+
+      const dbAfterReject = await Project.findById(proj._id).lean();
+      expect(dbAfterReject?.startDate).toEqual(new Date("2025-01-01T00:00:00.000Z"));
+      expect(dbAfterReject?.endDate).toEqual(new Date("2025-06-01T00:00:00.000Z"));
+
+      const validBothRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({
+          startDate: "2026-01-01T00:00:00.000Z",
+          endDate: "2026-06-01T00:00:00.000Z",
+        });
+
+      expect(validBothRes.status).toBe(200);
+      const dbAfterBoth = await Project.findById(proj._id).lean();
+      expect(dbAfterBoth?.startDate).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+      expect(dbAfterBoth?.endDate).toEqual(new Date("2026-06-01T00:00:00.000Z"));
+
+      const clearEndWithNewStartRes = await request(app)
+        .put(`/api/v1/projects/${proj._id}`)
+        .set("Authorization", "Bearer test-secret-token")
+        .send({
+          startDate: "2027-01-01T00:00:00.000Z",
+          endDate: "",
+        });
+
+      expect(clearEndWithNewStartRes.status).toBe(200);
+      const dbAfterClear = await Project.findById(proj._id).lean();
+      expect(dbAfterClear?.startDate).toEqual(new Date("2027-01-01T00:00:00.000Z"));
+      expect(dbAfterClear?.endDate).toBeUndefined();
+      expect("endDate" in (dbAfterClear as Record<string, unknown>)).toBe(false);
     });
   });
 });

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import { FilterQuery, Types } from "mongoose";
 import { escapeRegex, isValidHttpUrl, isHttpUrl, normalizeHttpUrl, parseBooleanField } from "../utils/stringUtils";
+import { parseAndValidateThreeDModel, ParsedThreeDModelValue } from "../utils/threeDModel";
 import { cleanupUploadedVersionMedia } from "../middlewares/uploadMiddleware";
 import {
   Project,
@@ -570,78 +571,6 @@ export interface ProjectQueryParams {
   featured?: string | string[];
   tag?: string | string[];
   status?: string | string[];
-}
-
-interface ParsedThreeDModelValue {
-  fileUrl?: string | null;
-  initialRotation?: [number, number, number];
-  enableExplodedView?: boolean;
-}
-
-interface ParseThreeDModelResult {
-  value?: ParsedThreeDModelValue;
-  error?: string;
-}
-
-function parseAndValidateThreeDModel(raw: unknown): ParseThreeDModelResult {
-  if (raw === null || raw === "null") {
-    return { error: "threeDModel cannot be null" };
-  }
-
-  let parsedRaw: unknown;
-  if (typeof raw === "string") {
-    try {
-      parsedRaw = JSON.parse(raw);
-    } catch {
-      return { error: "Invalid JSON format for threeDModel" };
-    }
-  } else if (typeof raw === "object") {
-    parsedRaw = raw;
-  } else {
-    return { error: "threeDModel must be an object" };
-  }
-
-  if (parsedRaw === null || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
-    return { error: "threeDModel must be an object" };
-  }
-
-  const parsedObj = parsedRaw as Record<string, unknown>;
-  const value: ParsedThreeDModelValue = {};
-
-  if (parsedObj.fileUrl !== undefined) {
-    if (parsedObj.fileUrl === null || parsedObj.fileUrl === "") {
-      value.fileUrl = null;
-    } else if (typeof parsedObj.fileUrl !== "string" || !isValidHttpUrl(parsedObj.fileUrl)) {
-      return { error: "threeDModel.fileUrl must be a valid http or https URL" };
-    } else {
-      value.fileUrl = parsedObj.fileUrl.trim();
-    }
-  }
-
-  if (parsedObj.initialRotation !== undefined) {
-    const rot = parsedObj.initialRotation;
-    if (
-      !Array.isArray(rot) ||
-      rot.length !== 3 ||
-      !rot.every((n) => typeof n === "number" && Number.isFinite(n))
-    ) {
-      return { error: "threeDModel.initialRotation must be an array of 3 finite numbers" };
-    }
-    value.initialRotation = [rot[0], rot[1], rot[2]];
-  }
-
-  if (parsedObj.enableExplodedView !== undefined) {
-    const parsedExploded = parseBooleanField(
-      parsedObj.enableExplodedView,
-      "threeDModel.enableExplodedView"
-    );
-    if (parsedExploded.error) {
-      return { error: parsedExploded.error };
-    }
-    value.enableExplodedView = parsedExploded.value;
-  }
-
-  return { value };
 }
 
 function parseJsonField<T>(field: unknown, defaultValue: T): T {
@@ -1542,58 +1471,74 @@ export const updateProject = async (
         updatePayload.githubLink = body.githubLink.trim();
       }
     }
+    let parsedStartDate: Date | undefined = undefined;
     if (body.startDate !== undefined) {
       if (typeof body.startDate !== "string" || body.startDate.trim() === "") {
         await cleanupUploadedVersionMedia(req);
         res.status(400).json({ success: false, message: "Invalid startDate format" });
         return;
       }
-      const parsedStartDate = new Date(body.startDate.trim());
-      if (isNaN(parsedStartDate.getTime())) {
+      const d = new Date(body.startDate.trim());
+      if (isNaN(d.getTime())) {
         await cleanupUploadedVersionMedia(req);
         res.status(400).json({ success: false, message: "Invalid startDate format" });
         return;
       }
+      parsedStartDate = d;
       updatePayload.startDate = parsedStartDate;
     }
+
+    let parsedEndDate: Date | undefined = undefined;
+    let isUnsettingEndDate = false;
     if (body.endDate !== undefined) {
       if (body.endDate === null || (typeof body.endDate === "string" && body.endDate.trim() === "")) {
         unsetPayload.endDate = 1;
+        isUnsettingEndDate = true;
       } else if (typeof body.endDate !== "string") {
         await cleanupUploadedVersionMedia(req);
         res.status(400).json({ success: false, message: "Invalid endDate format" });
         return;
       } else {
-        const parsedEndDate = new Date(body.endDate.trim());
-        if (isNaN(parsedEndDate.getTime())) {
+        const d = new Date(body.endDate.trim());
+        if (isNaN(d.getTime())) {
           await cleanupUploadedVersionMedia(req);
           res.status(400).json({ success: false, message: "Invalid endDate format" });
           return;
         }
+        parsedEndDate = d;
+        updatePayload.endDate = parsedEndDate;
+      }
+    }
 
-        let effectiveStartDate: Date | undefined = updatePayload.startDate as Date | undefined;
-        if (!effectiveStartDate) {
-          const existingProject = await getExistingProject();
-          if (!existingProject) {
-            await cleanupUploadedVersionMedia(req);
-            res.status(404).json({
-              success: false,
-              message: `Project not found with id: ${id}`,
-            });
-            return;
-          }
-          effectiveStartDate = existingProject.startDate;
-        }
+    if (parsedStartDate !== undefined || parsedEndDate !== undefined) {
+      let effectiveStartDate: Date | undefined = parsedStartDate;
+      let effectiveEndDate: Date | undefined = isUnsettingEndDate ? undefined : parsedEndDate;
 
-        if (effectiveStartDate && parsedEndDate < effectiveStartDate) {
+      if (!effectiveStartDate || (!isUnsettingEndDate && effectiveEndDate === undefined)) {
+        const existingProject = await getExistingProject();
+        if (!existingProject) {
           await cleanupUploadedVersionMedia(req);
-          res.status(400).json({
+          res.status(404).json({
             success: false,
-            message: "endDate cannot be earlier than startDate",
+            message: `Project not found with id: ${id}`,
           });
           return;
         }
-        updatePayload.endDate = parsedEndDate;
+        if (!effectiveStartDate) {
+          effectiveStartDate = existingProject.startDate;
+        }
+        if (!isUnsettingEndDate && effectiveEndDate === undefined) {
+          effectiveEndDate = existingProject.endDate;
+        }
+      }
+
+      if (effectiveStartDate && effectiveEndDate && effectiveEndDate < effectiveStartDate) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({
+          success: false,
+          message: "endDate cannot be earlier than startDate",
+        });
+        return;
       }
     }
 
@@ -1634,15 +1579,17 @@ export const updateProject = async (
         res.status(400).json({ success: false, message: threeDResult.error });
         return;
       }
-      const validated3D = threeDResult.value!;
-      if (validated3D.fileUrl !== undefined) {
-        updatePayload["threeDModel.fileUrl"] = validated3D.fileUrl;
-      }
-      if (validated3D.initialRotation !== undefined) {
-        updatePayload["threeDModel.initialRotation"] = validated3D.initialRotation;
-      }
-      if (validated3D.enableExplodedView !== undefined) {
-        updatePayload["threeDModel.enableExplodedView"] = validated3D.enableExplodedView;
+      if (threeDResult.value !== undefined) {
+        const validated3D = threeDResult.value;
+        if (validated3D.fileUrl !== undefined) {
+          updatePayload["threeDModel.fileUrl"] = validated3D.fileUrl;
+        }
+        if (validated3D.initialRotation !== undefined) {
+          updatePayload["threeDModel.initialRotation"] = validated3D.initialRotation;
+        }
+        if (validated3D.enableExplodedView !== undefined) {
+          updatePayload["threeDModel.enableExplodedView"] = validated3D.enableExplodedView;
+        }
       }
     }
     if (body.skills !== undefined) {

@@ -328,8 +328,8 @@ HTTP Request
 - **Behavior**: Partial update of supplied fields.
   - `host` & `hostedBy`: Switching `host` to `"self"` automatically clears `hostedBy` to `[]`. Setting `host` to `"people"` requires non-empty `hostedBy`. Supplying `hostedBy` while stored `host` is `"self"` returns `400 Bad Request`.
   - `forkedFrom`: Validates http/https (max 2048 chars); empty string `""` or `null` clears to `null`; omitted leaves unchanged.
-  - `endDate`: Empty string `""` or `null` unsets `endDate` from the project document (`$unset`); non-empty dates are validated and must not be earlier than `startDate` (`400 Bad Request`).
-  - `threeDModel`: Partial settings updates (`initialRotation` `[x, y, z]` finite numbers and `enableExplodedView` boolean/`"true"`/`"false"`) merge cleanly without wiping an existing `threeDModel.fileUrl` when no new `.glb`/`.gltf` file is uploaded.
+  - `endDate`: Empty string `""` or `null` unsets `endDate` from the project document (`$unset`); non-empty dates are validated and must not be earlier than `startDate` (`400 Bad Request` — also enforced when updating `startDate` alone while an `endDate` is stored).
+  - `threeDModel`: Partial settings updates (`initialRotation` `[x, y, z]` finite numbers and `enableExplodedView` boolean/`"true"`/`"false"`) merge cleanly without wiping an existing `threeDModel.fileUrl` when no new `.glb`/`.gltf` file is uploaded. Blank `""` is ignored as not provided; `null` or `"null"` returns `400 Bad Request`.
 - **Gallery Invariant**: `PUT /api/v1/projects/:id` must **NOT** change `gallery` (the field is ignored if sent) so a general project edit can never overwrite gallery items.
 - **Versions Invariant**: `PUT /api/v1/projects/:id` must **NOT** change `versions` (the field is ignored if sent); stored project versions remain unchanged. Version modifications must be performed through the dedicated version endpoints (`POST/PUT/DELETE /api/v1/projects/:slug/versions...`).
 - **Response**: `200 OK`
@@ -1441,7 +1441,7 @@ export interface IPerson {
 | `403 Forbidden` | Origin Forbidden | Request origin not allowed by CORS policy. |
 | `404 Not Found` | Not Found | Route does not exist; resource ID does not exist; project slug not found; unauthenticated attempt to read an `invisible` project. |
 | `409 Conflict` | Duplicate Key | Duplicate project slug; duplicate skill name; duplicate cert title; duplicate achievement title; duplicate experience organization; attempting to `POST /api/v1/config` when config already exists. |
-| `413 Payload Too Large` | Upload Too Large | Uploaded file exceeds `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes) or Cloudinary file size limit (`{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`). |
+| `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
 | `500 Server Error` | Server Fault | Unconfigured `ADMIN_SECRET`; database connection failure; unhandled controller crash. |
 
 ---
