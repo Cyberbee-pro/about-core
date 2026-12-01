@@ -4,4 +4,4 @@ reviews:
     - "!/.agents/**"
     - "!**/skill.md"
     - "!docs/**"
-    - "!/graphify-outg"
+    - "!/graphify-out"

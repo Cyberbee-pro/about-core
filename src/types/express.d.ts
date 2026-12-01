@@ -11,6 +11,7 @@ declare global {
       adminAuthenticated?: boolean;
       uploadedMediaAssets?: UploadedMediaAsset[];
       galleryUploadedFiles?: Array<{ url: string }>;
+      uploadTransportMaxMb?: number;
     }
   }
 }
