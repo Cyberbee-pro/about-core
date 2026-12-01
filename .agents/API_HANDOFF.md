@@ -473,7 +473,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 #### Upload Limits & Storage Constraints
 - **MIME Types**: Images only (`image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`, `image/svg+xml`). Videos, 3D GLB models, or any non-image files return `400 Bad Request` with immediate rollback.
-- **File Size**: Configurable via `CL_MAX_SIZE` environment variable in MB (defaults to `10` MB / `10485760` bytes per file when unset or invalid). Oversized uploads return `413 Payload Too Large`.
+- **File Size**: Non-video uploads (`image`, `galleryImages`, `galleryImage`, `threeDModel`, PDFs, etc.) are configurable via `CL_MAX_SIZE` in MB (defaults to `10` MB / `10485760` bytes per file when unset or invalid). Video uploads (`videoDemo`) are configurable via `CL_VIDEO_MAX_SIZE` in MB (defaults to `100` MB / `104857600` bytes). Oversized uploads return `413 Payload Too Large`.
 - **Batch Size**: Max 10 files per request.
 - **Item Limit**: Max 30 gallery items per project and max 30 gallery items per version. Requests that would exceed 30 items return `400 Bad Request`, reject the mutation, and roll back any uploaded Cloudinary assets.
 - **Rollback Guarantee**: In any failed request (`400`, `404`, `409`, `500`, limit exceeded), uploaded Cloudinary files are destroyed with `{ resource_type: "image" }`. On success, no assets are destroyed. Deleting or replacing gallery items retains the Cloudinary assets.
@@ -1082,7 +1082,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 #### `POST /api/v1/people`
 - **Access**: Admin (Requires `ADMIN_SECRET`)
 - **Content-Type**: `application/json` or `multipart/form-data`
-- **Multipart Upload Field**: `profilePicUrl` (single file, image MIME only, 100 MB max)
+- **Multipart Upload Field**: `profilePicUrl` (single file, image MIME only, `CL_MAX_SIZE` MB max, default `10` MB)
 - **Folder Structure**: `portfolio/people/<derived-name>/<derived-name>`
 - **Body Fields**:
   - `name` (required, trimmed string; case-insensitive unique across all people, returns `409 Conflict` on collision)
@@ -1167,7 +1167,7 @@ x-admin-token: <ADMIN_SECRET>
 
 ## 6. Media Uploads & Cloudinary Directory Structure
 
-All media uploads are buffered in memory (100 MB file size limit) via Multer, validated for MIME types/extensions, and uploaded to Cloudinary:
+All media uploads are buffered in memory (`CL_MAX_SIZE` default `10` MB for non-video files/PDFs; `CL_VIDEO_MAX_SIZE` default `100` MB for `videoDemo`) via Multer, validated for MIME types/extensions, and uploaded to Cloudinary:
 
 - **Allowed Images**: `image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`, `image/svg+xml`.
 - **Allowed Videos**: `video/mp4`, `video/webm`, `video/quicktime`, `video/x-matroska`.
@@ -1441,7 +1441,7 @@ export interface IPerson {
 | `403 Forbidden` | Origin Forbidden | Request origin not allowed by CORS policy. |
 | `404 Not Found` | Not Found | Route does not exist; resource ID does not exist; project slug not found; unauthenticated attempt to read an `invisible` project. |
 | `409 Conflict` | Duplicate Key | Duplicate project slug; duplicate skill name; duplicate cert title; duplicate achievement title; duplicate experience organization; attempting to `POST /api/v1/config` when config already exists. |
-| `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
+| `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes for non-video files) or `CL_VIDEO_MAX_SIZE` MB (default `100` MB / `104857600` bytes for `videoDemo`) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
 | `500 Server Error` | Server Fault | Unconfigured `ADMIN_SECRET`; database connection failure; unhandled controller crash. |
 
 ---

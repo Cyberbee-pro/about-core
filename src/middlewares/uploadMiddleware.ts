@@ -68,9 +68,13 @@ const fileFilter = (
 };
 
 export const DEFAULT_MAX_FILE_SIZE_MB = 10;
+export const DEFAULT_MAX_VIDEO_SIZE_MB = 100;
 
-export const getMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } => {
-  const raw = process.env.CL_MAX_SIZE;
+function parseEnvMaxSizeMb(
+  envVarName: string,
+  defaultMb: number
+): { maxMb: number; maxBytes: number } {
+  const raw = process.env[envVarName];
   if (typeof raw === "string" && raw.trim() !== "") {
     const parsed = Number(raw.trim());
     if (Number.isFinite(parsed) && parsed > 0) {
@@ -81,10 +85,16 @@ export const getMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } => {
     }
   }
   return {
-    maxMb: DEFAULT_MAX_FILE_SIZE_MB,
-    maxBytes: DEFAULT_MAX_FILE_SIZE_MB * 1024 * 1024,
+    maxMb: defaultMb,
+    maxBytes: defaultMb * 1024 * 1024,
   };
-};
+}
+
+export const getMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
+  parseEnvMaxSizeMb("CL_MAX_SIZE", DEFAULT_MAX_FILE_SIZE_MB);
+
+export const getVideoMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
+  parseEnvMaxSizeMb("CL_VIDEO_MAX_SIZE", DEFAULT_MAX_VIDEO_SIZE_MB);
 
 export const upload = multer({
   storage,
@@ -97,14 +107,47 @@ export const upload = multer({
 const dynamicFields = (
   fields: readonly multer.Field[]
 ): ((req: Request, res: Response, next: NextFunction) => void) => {
+  const includesVideoField = fields.some((field) => field.name === "videoDemo");
+
   return (req: Request, res: Response, next: NextFunction): void => {
-    const { maxBytes } = getMaxFileSizeLimit();
+    const nonVideoLimit = getMaxFileSizeLimit();
+    const videoLimit = getVideoMaxFileSizeLimit();
+    const transportLimit =
+      includesVideoField && videoLimit.maxBytes > nonVideoLimit.maxBytes
+        ? videoLimit
+        : nonVideoLimit;
+
+    req.uploadTransportMaxMb = transportLimit.maxMb;
+
     const instance = multer({
       storage,
       fileFilter,
-      limits: { fileSize: maxBytes },
+      limits: { fileSize: transportLimit.maxBytes },
     });
-    instance.fields(fields)(req, res, next);
+
+    instance.fields(fields)(req, res, (err?: unknown) => {
+      if (err) {
+        next(err);
+        return;
+      }
+
+      const files = req.files as MulterFilesMap | undefined;
+      if (files) {
+        for (const fileList of Object.values(files)) {
+          if (!Array.isArray(fileList)) continue;
+          for (const file of fileList) {
+            const fieldLimit =
+              file.fieldname === "videoDemo" ? videoLimit : nonVideoLimit;
+            if (file.size > fieldLimit.maxBytes) {
+              next(new multer.MulterError("LIMIT_FILE_SIZE", file.fieldname));
+              return;
+            }
+          }
+        }
+      }
+
+      next();
+    });
   };
 };
 

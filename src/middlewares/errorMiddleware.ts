@@ -1,11 +1,16 @@
 import { Request, Response, NextFunction } from "express";
-import { cleanupUploadedVersionMedia, getMaxFileSizeLimit } from "./uploadMiddleware";
+import {
+  cleanupUploadedVersionMedia,
+  getMaxFileSizeLimit,
+  getVideoMaxFileSizeLimit,
+} from "./uploadMiddleware";
 
 export interface CustomError extends Error {
   statusCode?: number;
   http_code?: number;
   errors?: Record<string, unknown>;
   code?: number | string;
+  field?: string;
 }
 
 function formatCloudinarySizeMessage(rawMessage: string): string {
@@ -58,9 +63,6 @@ export const errorMiddleware = async (
   let message = "Internal Server Error";
   let errors: Record<string, unknown> | undefined;
 
-  const { maxMb } = getMaxFileSizeLimit();
-  const limitExceededMessage = `File size exceeds the maximum allowed limit of ${maxMb} MB`;
-
   if (err instanceof Error) {
     const customErr = err as CustomError;
     message = customErr.message || message;
@@ -68,8 +70,14 @@ export const errorMiddleware = async (
 
     if (customErr.name === "MulterError") {
       if (customErr.code === "LIMIT_FILE_SIZE") {
+        const limitMb =
+          customErr.field === "videoDemo"
+            ? getVideoMaxFileSizeLimit().maxMb
+            : typeof customErr.field === "string" && customErr.field.length > 0
+              ? getMaxFileSizeLimit().maxMb
+              : (req.uploadTransportMaxMb ?? getMaxFileSizeLimit().maxMb);
         statusCode = 413;
-        message = limitExceededMessage;
+        message = `File size exceeds the maximum allowed limit of ${limitMb} MB`;
       } else {
         statusCode = 400;
       }

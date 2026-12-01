@@ -1095,5 +1095,157 @@ describe("In-Memory MongoDB Integration & Clearing Tests", () => {
       expect(dbAfterClear?.endDate).toBeUndefined();
       expect("endDate" in (dbAfterClear as Record<string, unknown>)).toBe(false);
     });
+
+    it("allows a 29.1 MB videoDemo alongside <10 MB image, threeDModel, and galleryImages under default caps", async () => {
+      const prevMaxSize = process.env.CL_MAX_SIZE;
+      const prevVideoMaxSize = process.env.CL_VIDEO_MAX_SIZE;
+
+      try {
+        delete process.env.CL_MAX_SIZE;
+        delete process.env.CL_VIDEO_MAX_SIZE;
+
+        const videoBuffer = Buffer.alloc(Math.floor(29.1 * 1024 * 1024), 1);
+        const imageBuffer = Buffer.alloc(600 * 1024, 2);
+        const modelBuffer = Buffer.alloc(865 * 1024, 3);
+        const galleryBuffer = Buffer.alloc(500 * 1024, 4);
+
+        const res = await request(app)
+          .post("/api/v1/projects")
+          .set("Authorization", "Bearer test-secret-token")
+          .field("title", "Large Video Project")
+          .field("category", "video")
+          .field("description", "Supports 29.1 MB video with <10 MB image/3D/gallery")
+          .attach("videoDemo", videoBuffer, {
+            filename: "demo.mp4",
+            contentType: "video/mp4",
+          })
+          .attach("image", imageBuffer, {
+            filename: "cover.png",
+            contentType: "image/png",
+          })
+          .attach("threeDModel", modelBuffer, {
+            filename: "model.glb",
+            contentType: "model/gltf-binary",
+          })
+          .attach("galleryImages", galleryBuffer, {
+            filename: "shot.png",
+            contentType: "image/png",
+          });
+
+        expect(res.status).toBe(201);
+        expect(res.body.data.videoDemo).toContain("https://res.cloudinary.com/demo/video/");
+
+        const persisted = await Project.findById(res.body.data._id).lean();
+        expect(persisted).toBeDefined();
+        expect(persisted?.videoDemo).toBe(res.body.data.videoDemo);
+        expect(persisted?.threeDModel?.fileUrl).toContain("https://res.cloudinary.com/demo/raw/");
+        expect(persisted?.gallery).toHaveLength(1);
+      } finally {
+        if (prevMaxSize === undefined) {
+          delete process.env.CL_MAX_SIZE;
+        } else {
+          process.env.CL_MAX_SIZE = prevMaxSize;
+        }
+        if (prevVideoMaxSize === undefined) {
+          delete process.env.CL_VIDEO_MAX_SIZE;
+        } else {
+          process.env.CL_VIDEO_MAX_SIZE = prevVideoMaxSize;
+        }
+      }
+    }, 30000);
+
+    it("rejects mixed 25 MB video + 10.5 MB image atomically with 413 and zero Cloudinary uploads", async () => {
+      const prevMaxSize = process.env.CL_MAX_SIZE;
+      const prevVideoMaxSize = process.env.CL_VIDEO_MAX_SIZE;
+
+      try {
+        delete process.env.CL_MAX_SIZE;
+        delete process.env.CL_VIDEO_MAX_SIZE;
+
+        const validVideoBuffer = Buffer.alloc(25 * 1024 * 1024, 1);
+        const oversizedImageBuffer = Buffer.alloc(Math.floor(10.5 * 1024 * 1024), 2);
+
+        const res = await request(app)
+          .post("/api/v1/projects")
+          .set("Authorization", "Bearer test-secret-token")
+          .field("title", "Mixed Oversized Image Project")
+          .field("category", "video")
+          .field("description", "Should fail atomically before uploading videoDemo")
+          .attach("videoDemo", validVideoBuffer, {
+            filename: "demo.mp4",
+            contentType: "video/mp4",
+          })
+          .attach("image", oversizedImageBuffer, {
+            filename: "oversized.png",
+            contentType: "image/png",
+          });
+
+        expect(res.status).toBe(413);
+        expect(res.body).toEqual({
+          success: false,
+          message: "File size exceeds the maximum allowed limit of 10 MB",
+        });
+        expect(mockUploadCalls).toHaveLength(0);
+        expect(await Project.countDocuments({})).toBe(0);
+      } finally {
+        if (prevMaxSize === undefined) {
+          delete process.env.CL_MAX_SIZE;
+        } else {
+          process.env.CL_MAX_SIZE = prevMaxSize;
+        }
+        if (prevVideoMaxSize === undefined) {
+          delete process.env.CL_VIDEO_MAX_SIZE;
+        } else {
+          process.env.CL_VIDEO_MAX_SIZE = prevVideoMaxSize;
+        }
+      }
+    }, 30000);
+
+    it("rejects videoDemo exceeding CL_VIDEO_MAX_SIZE with 413 and video limit message", async () => {
+      const prevMaxSize = process.env.CL_MAX_SIZE;
+      const prevVideoMaxSize = process.env.CL_VIDEO_MAX_SIZE;
+
+      try {
+        delete process.env.CL_MAX_SIZE;
+        process.env.CL_VIDEO_MAX_SIZE = "15";
+
+        const oversizedVideoBuffer = Buffer.alloc(16 * 1024 * 1024, 1);
+        const smallImageBuffer = Buffer.alloc(100 * 1024, 2);
+
+        const res = await request(app)
+          .post("/api/v1/projects")
+          .set("Authorization", "Bearer test-secret-token")
+          .field("title", "Oversized Video Project")
+          .field("category", "video")
+          .field("description", "Exceeds 15 MB video cap")
+          .attach("image", smallImageBuffer, {
+            filename: "cover.png",
+            contentType: "image/png",
+          })
+          .attach("videoDemo", oversizedVideoBuffer, {
+            filename: "too-big.mp4",
+            contentType: "video/mp4",
+          });
+
+        expect(res.status).toBe(413);
+        expect(res.body).toEqual({
+          success: false,
+          message: "File size exceeds the maximum allowed limit of 15 MB",
+        });
+        expect(mockUploadCalls).toHaveLength(0);
+        expect(await Project.countDocuments({})).toBe(0);
+      } finally {
+        if (prevMaxSize === undefined) {
+          delete process.env.CL_MAX_SIZE;
+        } else {
+          process.env.CL_MAX_SIZE = prevMaxSize;
+        }
+        if (prevVideoMaxSize === undefined) {
+          delete process.env.CL_VIDEO_MAX_SIZE;
+        } else {
+          process.env.CL_VIDEO_MAX_SIZE = prevVideoMaxSize;
+        }
+      }
+    }, 30000);
   });
 });
