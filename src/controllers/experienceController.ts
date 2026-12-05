@@ -31,23 +31,41 @@ function parsePositions(val: unknown): { positions?: IExperiencePosition[]; erro
   return { positions: list as IExperiencePosition[] };
 }
 
-function parseSkills(val: unknown): Types.ObjectId[] {
+function parseSkills(val: unknown): { skills?: Types.ObjectId[]; error?: string } {
+  let rawIds: string[] = [];
   if (typeof val === "string") {
     try {
-      const parsed = JSON.parse(val) as string[];
-      return parsed.map((s) => new Types.ObjectId(s));
+      const parsed: unknown = JSON.parse(val);
+      if (!Array.isArray(parsed)) {
+        return { error: "skills must be an array of valid ObjectIds" };
+      }
+      rawIds = parsed.map((s) => String(s).trim()).filter(Boolean);
     } catch {
-      return val
+      rawIds = val
         .split(",")
         .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => new Types.ObjectId(s));
+        .filter(Boolean);
     }
+  } else if (Array.isArray(val)) {
+    for (const item of val) {
+      if (typeof item !== "string" && !(item instanceof Types.ObjectId)) {
+        return { error: "skills must contain valid ObjectId strings" };
+      }
+      const trimmed = String(item).trim();
+      if (trimmed) rawIds.push(trimmed);
+    }
+  } else if (val !== undefined) {
+    return { error: "skills must be an array of valid ObjectIds" };
   }
-  if (Array.isArray(val)) {
-    return (val as unknown[]).map((s) => new Types.ObjectId(String(s)));
+
+  const skills: Types.ObjectId[] = [];
+  for (const id of rawIds) {
+    if (!Types.ObjectId.isValid(id)) {
+      return { error: `Invalid skill ID format: '${id}'` };
+    }
+    skills.push(new Types.ObjectId(id));
   }
-  return [];
+  return { skills };
 }
 
 export const getExperiences = async (
@@ -96,7 +114,8 @@ export const createExperience = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const trimmedOrg = (req.body.organization || "").trim();
+    const trimmedOrg =
+      typeof req.body.organization === "string" ? req.body.organization.trim() : "";
     if (!trimmedOrg) {
       res.status(400).json({
         success: false,
@@ -186,7 +205,12 @@ export const createExperience = async (
       }
     }
 
-    const skills = parseSkills(req.body.skills);
+    const skillsResult = parseSkills(req.body.skills);
+    if (skillsResult.error) {
+      res.status(400).json({ success: false, message: skillsResult.error });
+      return;
+    }
+    const skills = skillsResult.skills ?? [];
     const weight =
       req.body.weight !== undefined ? Number(req.body.weight) || 0 : 0;
 
@@ -217,6 +241,13 @@ export const updateExperience = async (
   try {
     const updateData: Record<string, unknown> = {};
     if (req.body.organization !== undefined) {
+      if (typeof req.body.organization !== "string" || !req.body.organization.trim()) {
+        res.status(400).json({
+          success: false,
+          message: "Experience organization must be a non-empty string",
+        });
+        return;
+      }
       const trimmedOrg = req.body.organization.trim();
       const existingExperience = await Experience.findOne({
         organization: { $regex: new RegExp(`^${escapeRegex(trimmedOrg)}$`, "i") },
@@ -247,7 +278,14 @@ export const updateExperience = async (
         updateData.iconUrl = "";
       }
     }
-    if (req.body.skills !== undefined) updateData.skills = parseSkills(req.body.skills);
+    if (req.body.skills !== undefined) {
+      const skillsResult = parseSkills(req.body.skills);
+      if (skillsResult.error) {
+        res.status(400).json({ success: false, message: skillsResult.error });
+        return;
+      }
+      updateData.skills = skillsResult.skills ?? [];
+    }
     if (req.body.weight !== undefined) updateData.weight = Number(req.body.weight) || 0;
 
     if (req.body.positions !== undefined) {

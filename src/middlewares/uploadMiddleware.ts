@@ -38,7 +38,6 @@ const fileFilter = (
     "image/png",
     "image/webp",
     "image/gif",
-    "image/svg+xml",
   ];
   const allowedVideoMimes = [
     "video/mp4",
@@ -46,14 +45,21 @@ const fileFilter = (
     "video/quicktime",
     "video/x-matroska",
   ];
+  const isSvg =
+    file.mimetype.toLowerCase() === "image/svg+xml" ||
+    /\.svg$/i.test(file.originalname);
   const is3DModelExtension = /\.(glb|gltf)$/i.test(file.originalname);
-  const isImage = file.mimetype.startsWith("image/") || allowedImageMimes.includes(file.mimetype);
+  const isImage =
+    !isSvg &&
+    (file.mimetype.startsWith("image/") || allowedImageMimes.includes(file.mimetype));
   const isVideo = file.mimetype.startsWith("video/") || allowedVideoMimes.includes(file.mimetype);
   const is3DModel =
     is3DModelExtension ||
     file.mimetype === "model/gltf-binary" ||
     file.mimetype === "model/gltf+json" ||
-    file.mimetype === "application/octet-stream";
+    (file.fieldname === "threeDModel" &&
+      file.mimetype === "application/octet-stream" &&
+      is3DModelExtension);
   const isPdf =
     file.mimetype === "application/pdf" ||
     /\.pdf$/i.test(file.originalname);
@@ -623,10 +629,11 @@ export const processMediaUploads = async (
       "image/png",
       "image/webp",
       "image/gif",
-      "image/svg+xml",
     ];
     const isAllowedImage = (file: Express.Multer.File) =>
-      file.mimetype.startsWith("image/") || allowedImageMimes.includes(file.mimetype);
+      file.mimetype.toLowerCase() !== "image/svg+xml" &&
+      !/\.svg$/i.test(file.originalname) &&
+      (file.mimetype.startsWith("image/") || allowedImageMimes.includes(file.mimetype));
 
     if (
       (files.galleryImages && files.galleryImages.length > 0) ||
@@ -921,10 +928,11 @@ export const processPersonUploads = async (
         "image/png",
         "image/webp",
         "image/gif",
-        "image/svg+xml",
       ];
       const isAllowedImage =
-        file.mimetype.startsWith("image/") || allowedImageMimes.includes(file.mimetype);
+        file.mimetype.toLowerCase() !== "image/svg+xml" &&
+        !/\.svg$/i.test(file.originalname) &&
+        (file.mimetype.startsWith("image/") || allowedImageMimes.includes(file.mimetype));
 
       if (!isAllowedImage) {
         await cleanupUploadedVersionMedia(req);

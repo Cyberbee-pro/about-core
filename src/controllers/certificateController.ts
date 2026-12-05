@@ -48,7 +48,8 @@ export const createCertificate = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const trimmedTitle = (req.body.title || "").trim();
+    const trimmedTitle =
+      typeof req.body.title === "string" ? req.body.title.trim() : "";
     if (!trimmedTitle) {
       res.status(400).json({
         success: false,
@@ -103,7 +104,8 @@ export const createCertificate = async (
       description: req.body.description || "",
       link,
       mediaUrl,
-      organization: (req.body.organization || "").trim(),
+      organization:
+        typeof req.body.organization === "string" ? req.body.organization.trim() : "",
       weight,
     });
 
@@ -125,6 +127,13 @@ export const updateCertificate = async (
     const updateData: Record<string, unknown> = {};
     const unsetData: Record<string, unknown> = {};
     if (req.body.title !== undefined) {
+      if (typeof req.body.title !== "string" || !req.body.title.trim()) {
+        res.status(400).json({
+          success: false,
+          message: "Certificate title must be a non-empty string",
+        });
+        return;
+      }
       const trimmedTitle = req.body.title.trim();
       const existingCert = await Certificate.findOne({
         title: { $regex: new RegExp(`^${escapeRegex(trimmedTitle)}$`, "i") },
@@ -175,6 +184,13 @@ export const updateCertificate = async (
       }
     }
     if (req.body.organization !== undefined) {
+      if (typeof req.body.organization !== "string") {
+        res.status(400).json({
+          success: false,
+          message: "Certificate organization must be a string",
+        });
+        return;
+      }
       updateData.organization = req.body.organization.trim();
     }
     if (req.body.weight !== undefined) {

@@ -24,12 +24,7 @@ export const dbLoggerMiddleware = (
       const dayKey = now.toISOString().slice(0, 10);
       const method = req.method;
       const endpoint = req.originalUrl || req.url;
-      const forwardedFor = req.headers["x-forwarded-for"];
-      const ip =
-        (typeof forwardedFor === "string" ? forwardedFor.split(",")[0].trim() : undefined) ||
-        req.socket.remoteAddress ||
-        req.ip ||
-        "unknown";
+      const ip = req.ip || req.socket.remoteAddress || "unknown";
       const rawUserAgent = req.headers["user-agent"];
       const userAgent =
         typeof rawUserAgent === "string" && rawUserAgent.trim() !== ""

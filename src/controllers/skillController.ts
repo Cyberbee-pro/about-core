@@ -62,7 +62,8 @@ export const createSkill = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const trimmedName = (req.body.name || "").trim();
+    const trimmedName =
+      typeof req.body.name === "string" ? req.body.name.trim() : "";
     if (!trimmedName) {
       await cleanupUploadedVersionMedia(req);
       res.status(400).json({
@@ -142,6 +143,13 @@ export const updateSkill = async (
   try {
     const updateData: Record<string, unknown> = {};
     if (req.body.name !== undefined) {
+      if (typeof req.body.name !== "string" || !req.body.name.trim()) {
+        res.status(400).json({
+          success: false,
+          message: "Skill name must be a non-empty string",
+        });
+        return;
+      }
       const trimmedName = req.body.name.trim();
       const existingSkill = await Skill.findOne({
         name: { $regex: new RegExp(`^${escapeRegex(trimmedName)}$`, "i") },
