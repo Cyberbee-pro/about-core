@@ -191,9 +191,7 @@ HTTP Request
   "version": "1.0.0",
   "timestamp": "2026-10-17T09:42:00.000Z",
   "dbStatus": "connected",
-  "memoryUsageMB": 38,
-  "nodeVersion": "v20.18.0",
-  "env": "production"
+  "memoryUsageMB": 38
 }
 ```
 
@@ -472,7 +470,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 - An explicit empty string `""` clears the caption.
 
 #### Upload Limits & Storage Constraints
-- **MIME Types**: Images only (`image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`, `image/svg+xml`). Videos, 3D GLB models, or any non-image files return `400 Bad Request` with immediate rollback.
+- **MIME Types**: Images only (`image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`). Videos, SVGs, 3D GLB models, or any non-image files return `400 Bad Request` with immediate rollback.
 - **File Size**: Non-video uploads (`image`, `galleryImages`, `galleryImage`, `threeDModel`, PDFs, etc.) are configurable via `CL_MAX_SIZE` in MB (defaults to `10` MB / `10485760` bytes per file when unset or invalid). Video uploads (`videoDemo`) are configurable via `CL_VIDEO_MAX_SIZE` in MB (defaults to `100` MB / `104857600` bytes). Oversized uploads return `413 Payload Too Large`.
 - **Batch Size**: Max 10 files per request.
 - **Item Limit**: Max 30 gallery items per project and max 30 gallery items per version. Requests that would exceed 30 items return `400 Bad Request`, reject the mutation, and roll back any uploaded Cloudinary assets.
@@ -1169,7 +1167,7 @@ x-admin-token: <ADMIN_SECRET>
 
 All media uploads are buffered in memory (`CL_MAX_SIZE` default `10` MB for non-video files/PDFs; `CL_VIDEO_MAX_SIZE` default `100` MB for `videoDemo`) via Multer, validated for MIME types/extensions, and uploaded to Cloudinary:
 
-- **Allowed Images**: `image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`, `image/svg+xml`.
+- **Allowed Images**: `image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`. (SVG uploads are rejected to prevent stored XSS.)
 - **Allowed Videos**: `video/mp4`, `video/webm`, `video/quicktime`, `video/x-matroska`.
 - **Allowed 3D Models**: Extension `.glb` or `.gltf`, MIME `model/gltf-binary`, `model/gltf+json`, `application/octet-stream`.
 

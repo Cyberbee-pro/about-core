@@ -1,4 +1,11 @@
+import crypto from "crypto";
 import { Request, Response, NextFunction } from "express";
+
+function safeTokenEquals(provided: string, expected: string): boolean {
+  const providedDigest = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const expectedDigest = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
 
 export const authMiddleware = (
   req: Request,
@@ -26,7 +33,7 @@ export const authMiddleware = (
     token = customHeader.trim();
   }
 
-  if (!token || token !== adminSecret) {
+  if (!token || !safeTokenEquals(token, adminSecret)) {
     res.status(401).json({
       success: false,
       message: "Unauthorized: Invalid or missing admin credentials",

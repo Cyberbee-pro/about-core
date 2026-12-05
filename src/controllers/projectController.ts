@@ -573,6 +573,40 @@ export interface ProjectQueryParams {
   status?: string | string[];
 }
 
+function parseSkillObjectIds(raw: unknown): { skills?: Types.ObjectId[]; error?: string } {
+  let rawIds: string[] = [];
+  if (typeof raw === "string") {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        return { error: "skills must be an array of valid ObjectIds" };
+      }
+      rawIds = parsed.map((s) => String(s).trim()).filter(Boolean);
+    } catch {
+      rawIds = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    }
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item !== "string" && !(item instanceof Types.ObjectId)) {
+        return { error: "skills must contain valid ObjectId strings" };
+      }
+      const trimmed = String(item).trim();
+      if (trimmed) rawIds.push(trimmed);
+    }
+  } else if (raw !== undefined) {
+    return { error: "skills must be an array of valid ObjectIds" };
+  }
+
+  const skills: Types.ObjectId[] = [];
+  for (const id of rawIds) {
+    if (!Types.ObjectId.isValid(id)) {
+      return { error: `Invalid skill ID format: '${id}'` };
+    }
+    skills.push(new Types.ObjectId(id));
+  }
+  return { skills };
+}
+
 function parseJsonField<T>(field: unknown, defaultValue: T): T {
   if (typeof field === "string") {
     try {
@@ -1203,15 +1237,14 @@ export const createProject = async (
     }
 
     let skills: Types.ObjectId[] = [];
-    if (typeof body.skills === "string") {
-      try {
-        const parsed = JSON.parse(body.skills) as string[];
-        skills = parsed.map((s) => new Types.ObjectId(s));
-      } catch {
-        skills = body.skills.split(",").map((s) => s.trim()).filter(Boolean).map((s) => new Types.ObjectId(s));
+    if (body.skills !== undefined) {
+      const skillsResult = parseSkillObjectIds(body.skills);
+      if (skillsResult.error) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: skillsResult.error });
+        return;
       }
-    } else if (Array.isArray(body.skills)) {
-      skills = (body.skills as unknown[]).map((s) => new Types.ObjectId(String(s)));
+      skills = skillsResult.skills ?? [];
     }
 
     let gallery: IGalleryImage[] = [];
@@ -1593,16 +1626,13 @@ export const updateProject = async (
       }
     }
     if (body.skills !== undefined) {
-      if (typeof body.skills === "string") {
-        try {
-          const parsed = JSON.parse(body.skills) as string[];
-          updatePayload.skills = parsed.map((s) => new Types.ObjectId(s));
-        } catch {
-          updatePayload.skills = body.skills.split(",").map((s) => s.trim()).filter(Boolean).map((s) => new Types.ObjectId(s));
-        }
-      } else if (Array.isArray(body.skills)) {
-        updatePayload.skills = (body.skills as unknown[]).map((s) => new Types.ObjectId(String(s)));
+      const skillsResult = parseSkillObjectIds(body.skills);
+      if (skillsResult.error) {
+        await cleanupUploadedVersionMedia(req);
+        res.status(400).json({ success: false, message: skillsResult.error });
+        return;
       }
+      updatePayload.skills = skillsResult.skills ?? [];
     }
 
     if (body.forkedFrom !== undefined) {

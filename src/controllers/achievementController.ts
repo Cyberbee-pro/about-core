@@ -68,7 +68,8 @@ export const createAchievement = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const trimmedTitle = (req.body.title || "").trim();
+    const trimmedTitle =
+      typeof req.body.title === "string" ? req.body.title.trim() : "";
     if (!trimmedTitle) {
       res.status(400).json({
         success: false,
@@ -117,6 +118,13 @@ export const updateAchievement = async (
   try {
     const updateData: Record<string, unknown> = {};
     if (req.body.title !== undefined) {
+      if (typeof req.body.title !== "string" || !req.body.title.trim()) {
+        res.status(400).json({
+          success: false,
+          message: "Achievement title must be a non-empty string",
+        });
+        return;
+      }
       const trimmedTitle = req.body.title.trim();
       const existingAchievement = await Achievement.findOne({
         title: { $regex: new RegExp(`^${escapeRegex(trimmedTitle)}$`, "i") },

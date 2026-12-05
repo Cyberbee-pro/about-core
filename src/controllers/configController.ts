@@ -362,8 +362,6 @@ export const getHealth = async (_req: Request, res: Response): Promise<void> => 
     timestamp: new Date().toISOString(),
     dbStatus: mongoose.connection.readyState === 1 ? "connected" : "disconnected",
     memoryUsageMB: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
-    nodeVersion: process.version,
-    env: process.env.NODE_ENV || "development",
   });
 };
 

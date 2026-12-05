@@ -4,6 +4,7 @@ dotenv.config();
 
 import express, { Application, Request, Response } from "express";
 import cors from "cors";
+import rateLimit from "express-rate-limit";
 import { connectDB } from "./config/db";
 import { migrateSiteConfigResumeUrl } from "./models/SiteConfig";
 import { dbLoggerMiddleware } from "./middlewares/dbLoggerMiddleware";
@@ -20,6 +21,43 @@ import logRoutes from "./routes/logRoutes";
 import adminProjectRoutes from "./routes/adminProjectRoutes";
 
 const app: Application = express();
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+
+const shouldSkipRateLimit = (): boolean =>
+  process.env.NODE_ENV === "test" && process.env.ENABLE_RATE_LIMIT_IN_TEST !== "true";
+
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: shouldSkipRateLimit,
+  message: {
+    success: false,
+    message: "Too many requests, please try again later.",
+  },
+});
+
+const strictLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req: Request): boolean => {
+    if (shouldSkipRateLimit()) {
+      return true;
+    }
+    const isAdminPath = req.originalUrl.startsWith("/api/v1/admin");
+    const isWriteMethod =
+      req.method === "POST" || req.method === "PUT" || req.method === "DELETE";
+    return !isAdminPath && !isWriteMethod;
+  },
+  message: {
+    success: false,
+    message: "Too many requests, please try again later.",
+  },
+});
 
 const warnedInvalidOrigins = new Set<string>();
 let warnedEmptyClientOriginProd = false;
@@ -159,6 +197,10 @@ app.use(express.urlencoded({ extended: true }));
 
 // Serve static assets locally from public/ (mirrors Vercel Edge CDN in production)
 app.use(express.static(path.join(process.cwd(), "public")));
+
+// Rate limiting on API routes before DB request logging to prevent log flooding and brute-force
+app.use("/api", apiLimiter);
+app.use("/api", strictLimiter);
 
 // Custom LogEntry MongoDB logging middleware intercepts all requests
 app.use(dbLoggerMiddleware);

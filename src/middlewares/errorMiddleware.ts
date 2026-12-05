@@ -131,9 +131,14 @@ export const errorMiddleware = async (
     ...(errors ? { validationErrors: errors } : {}),
   };
 
+  const clientMessage =
+    statusCode >= 500 && process.env.NODE_ENV === "production"
+      ? "Internal Server Error"
+      : message;
+
   res.status(statusCode).json({
     success: false,
-    message,
+    message: clientMessage,
     ...(errors ? { errors } : {}),
   });
 };
