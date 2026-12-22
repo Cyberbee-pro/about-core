@@ -810,7 +810,7 @@ describe("SiteConfig Model", () => {
     expect(config.bioSummary).toBe("Full stack engineer specializing in distributed systems.");
     expect(config.pfpUrl).toBeUndefined();
     expect(config.pfpPublicId).toBeUndefined();
-    expect(config.resumePublicId).toBeUndefined();
+    expect(config.resumePublicId).toBeNull();
   });
 
   it("accepts optional pfpUrl and pfpPublicId", () => {
@@ -864,13 +864,14 @@ describe("SiteConfig Model", () => {
   });
 
 
-  it("fails validation on empty document without injecting schema defaults", () => {
+  it("fails validation on empty document without injecting schema defaults for required fields (resumeUrl defaults to null)", () => {
     const doc = new SiteConfig({});
     const error = doc.validateSync();
     expect(error).toBeDefined();
     expect(error!.errors.name).toBeDefined();
     expect(error!.errors.jobTitles).toBeDefined();
-    expect(error!.errors.resumeUrl).toBeDefined();
+    expect(error!.errors.resumeUrl).toBeUndefined();
+    expect(doc.resumeUrl).toBeNull();
     expect(error!.errors.statusMessage).toBeDefined();
     expect(error!.errors.bioSummary).toBeDefined();
   });
@@ -891,12 +892,14 @@ describe("SiteConfig Model", () => {
     expect(error!.errors.jobTitles).toBeDefined();
   });
 
-  it("fails validation when resumeUrl is missing", () => {
+  it("passes validation when resumeUrl is missing and defaults resumeUrl to null", () => {
     const { resumeUrl: _r, ...noResume } = validConfigData;
     const doc = new SiteConfig(noResume);
     const error = doc.validateSync();
-    expect(error).toBeDefined();
-    expect(error!.errors.resumeUrl).toBeDefined();
+    expect(error).toBeUndefined();
+    expect(doc.resumeUrl).toBeNull();
+    expect(doc.resumeFileName).toBe("resume.pdf");
+    expect(doc.resumeUpdatedAt).toBeNull();
   });
 
   it("fails validation when statusMessage is missing", () => {

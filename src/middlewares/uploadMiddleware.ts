@@ -544,12 +544,14 @@ export const hasUploadedResumeFile = (req: Request): boolean => {
 export const cleanupUploadedResume = async (req: Request): Promise<void> => {
   try {
     if (
-      hasUploadedResumeFile(req) &&
-      typeof req.body.resumePublicId === "string" &&
-      req.body.resumePublicId.trim()
+      typeof req.uploadedResumePublicId === "string" &&
+      req.uploadedResumePublicId.trim()
     ) {
-      const publicId = sanitizeResumePublicId(req.body.resumePublicId.trim());
-      req.body.resumePublicId = "";
+      const publicId = sanitizeResumePublicId(req.uploadedResumePublicId.trim());
+      req.uploadedResumePublicId = undefined;
+      if (req.body && typeof req.body === "object") {
+        req.body.resumePublicId = "";
+      }
       await cloudinary.uploader.destroy(publicId);
     }
   } catch {
@@ -1235,6 +1237,39 @@ export const isPdfBuffer = (buffer: Buffer): boolean => {
   return headerSlice.indexOf("%PDF-") !== -1;
 };
 
+const MAX_RESUME_ID_RETRIES = 3;
+
+const isCloudinaryDuplicateError = (err: unknown): boolean => {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { http_code?: number; statusCode?: number; message?: string };
+  if (e.http_code === 409 || e.statusCode === 409) return true;
+  return typeof e.message === "string" && /already exists|duplicate/i.test(e.message);
+};
+
+const uploadResumeBufferWithUniqueId = async (
+  buffer: Buffer,
+  folder: string
+): Promise<UploadApiResponse> => {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < MAX_RESUME_ID_RETRIES; attempt++) {
+    const publicId = getUniquePublicId("resume_date");
+    try {
+      return await uploadBufferToCloudinary(buffer, {
+        folder,
+        resource_type: "auto",
+        overwrite: false,
+        public_id: publicId,
+      });
+    } catch (error) {
+      lastError = error;
+      if (!isCloudinaryDuplicateError(error) || attempt === MAX_RESUME_ID_RETRIES - 1) {
+        throw error;
+      }
+    }
+  }
+  throw lastError;
+};
+
 export const processSiteConfigUploads = async (
   req: Request,
   res: Response,
@@ -1246,7 +1281,6 @@ export const processSiteConfigUploads = async (
     }
 
     const files = req.files as MulterFilesMap;
-    const cache: FolderCache = new Map();
 
     // 1. Process Profile Picture upload
     const pfpFile =
@@ -1282,6 +1316,12 @@ export const processSiteConfigUploads = async (
       (files.pdf && files.pdf[0]);
 
     if (resumeFile) {
+      // Never allow client-supplied resumePublicId to reach cleanupUploadedResume
+      if (req.body && typeof req.body === "object") {
+        delete req.body.resumePublicId;
+      }
+      req.uploadedResumePublicId = undefined;
+
       if (!isPdfBuffer(resumeFile.buffer)) {
         await cleanupUploadedVersionMedia(req);
         const err = new Error(
@@ -1292,14 +1332,18 @@ export const processSiteConfigUploads = async (
       }
 
       const folder = "portfolio/site_config/resume";
-      const publicId = await getNextResumePublicId(cache, folder);
-      const result = await uploadBufferToCloudinary(resumeFile.buffer, {
-        folder,
-        resource_type: "auto",
-        public_id: publicId,
-      });
-      req.body.resumeUrl = result.secure_url;
-      req.body.resumePublicId = sanitizeResumePublicId(result.public_id);
+      const result = await uploadResumeBufferWithUniqueId(resumeFile.buffer, folder);
+      const rawBaseName = path
+        .basename(resumeFile.originalname || "resume.pdf")
+        .replace(/[^\w.\- ]+/g, "_")
+        .trim();
+      const sanitizedName = sanitizeResumeFilename(rawBaseName) || "resume.pdf";
+      const cleanPublicId = sanitizeResumePublicId(result.public_id);
+
+      req.uploadedResumePublicId = cleanPublicId;
+      req.body.resumeUrl = sanitizeResumeUrl(result.secure_url);
+      req.body.resumePublicId = cleanPublicId;
+      req.body.resumeFileName = sanitizedName;
     }
 
     if (pfpFile || resumeFile) {
@@ -1336,6 +1380,14 @@ export const processResumeUpload = async (
       return next();
     }
 
+    // Never allow client-supplied resumePublicId (or spoofed URL/filename) to survive or trigger cleanup
+    if (req.body && typeof req.body === "object") {
+      delete req.body.resumePublicId;
+      delete req.body.resumeUrl;
+      delete req.body.resumeFileName;
+    }
+    req.uploadedResumePublicId = undefined;
+
     if (!isPdfBuffer(resumeFile.buffer)) {
       const err = new Error(
         "Invalid file content: only PDF files are allowed for resume upload"
@@ -1344,22 +1396,18 @@ export const processResumeUpload = async (
       return next(err);
     }
 
-    const cache: FolderCache = new Map();
     const folder = "portfolio/site_config/resume";
-    const publicId = await getNextResumePublicId(cache, folder);
-    const result = await uploadBufferToCloudinary(resumeFile.buffer, {
-      folder,
-      resource_type: "auto",
-      public_id: publicId,
-    });
+    const result = await uploadResumeBufferWithUniqueId(resumeFile.buffer, folder);
 
     const rawBaseName = path.basename(resumeFile.originalname || "resume.pdf")
       .replace(/[^\w.\- ]+/g, "_")
       .trim();
     const sanitizedName = sanitizeResumeFilename(rawBaseName) || "resume.pdf";
+    const cleanPublicId = sanitizeResumePublicId(result.public_id);
 
+    req.uploadedResumePublicId = cleanPublicId;
     req.body.resumeUrl = sanitizeResumeUrl(result.secure_url);
-    req.body.resumePublicId = sanitizeResumePublicId(result.public_id);
+    req.body.resumePublicId = cleanPublicId;
     req.body.resumeFileName = sanitizedName;
 
     attachRollbackOnFailure(req, res);

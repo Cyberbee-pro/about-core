@@ -10,6 +10,7 @@ declare global {
     interface Request {
       adminAuthenticated?: boolean;
       uploadedMediaAssets?: UploadedMediaAsset[];
+      uploadedResumePublicId?: string;
       galleryUploadedFiles?: Array<{ url: string }>;
       uploadTransportMaxMb?: number;
       uploadFieldMaxMb?: number;

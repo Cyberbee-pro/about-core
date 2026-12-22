@@ -1,24 +1,19 @@
-import path from "path";
 import { Request, Response, NextFunction } from "express";
 import { Types } from "mongoose";
-import cloudinary from "../config/cloudinary";
 import { SocialLink } from "../models/SocialLink";
-import { ResumeAsset, RESUME_ASSET_SINGLETON_KEY } from "../models/ResumeAsset";
-import { SiteConfig } from "../models/SiteConfig";
 import { ContactMessage } from "../models/ContactMessage";
-import {
-  hasUploadedResumeFile,
-  cleanupUploadedResume,
-} from "../middlewares/uploadMiddleware";
+import { cleanupUploadedResume } from "../middlewares/uploadMiddleware";
 import {
   isValidEmail,
   isValidSocialUrl,
   parseBooleanField,
-  sanitizeResumeFilename,
-  sanitizeResumePublicId,
-  sanitizeResumeUrl,
   extractParamString,
 } from "../utils/stringUtils";
+import {
+  loadPublicConnectAndConfig,
+  saveUploadedResumeToSiteConfig,
+  deleteResumeFromSiteConfig,
+} from "./configController";
 
 const MAX_SOCIAL_LABEL_LENGTH = 80;
 const MAX_SOCIAL_URL_LENGTH = 500;
@@ -48,44 +43,7 @@ export const getConnectData = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const [socials, resumeAsset] = await Promise.all([
-      SocialLink.find({ visible: true }).sort({ order: 1, createdAt: 1 }),
-      ResumeAsset.findOne({ singletonKey: RESUME_ASSET_SINGLETON_KEY }),
-    ]);
-
-    let resume: {
-      url: string | null;
-      fileName: string;
-      updatedAt: string | null;
-    };
-
-    if (resumeAsset) {
-      resume = {
-        url: resumeAsset.resumeUrl ?? null,
-        fileName: resumeAsset.fileName || "resume.pdf",
-        updatedAt:
-          resumeAsset.resumeUrl && resumeAsset.updatedAt
-            ? resumeAsset.updatedAt.toISOString()
-            : null,
-      };
-    } else {
-      const siteConfig = await SiteConfig.findOne();
-      if (siteConfig && siteConfig.resumeUrl) {
-        resume = {
-          url: siteConfig.resumeUrl,
-          fileName: "resume.pdf",
-          updatedAt: siteConfig.updatedAt
-            ? siteConfig.updatedAt.toISOString()
-            : null,
-        };
-      } else {
-        resume = {
-          url: null,
-          fileName: "resume.pdf",
-          updatedAt: null,
-        };
-      }
-    }
+    const { socials, resume } = await loadPublicConnectAndConfig();
 
     res.status(200).json({
       success: true,
@@ -480,71 +438,22 @@ export const uploadAdminResume = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    if (!hasUploadedResumeFile(req) || !req.body.resumeUrl) {
-      await cleanupUploadedResume(req);
-      res.status(400).json({
+    const result = await saveUploadedResumeToSiteConfig(req);
+    if (!result.ok) {
+      res.status(result.status).json({
         success: false,
-        message:
-          "No resume PDF file uploaded. Accepted multipart fields: resume, resumeFile, resumePdf, pdf, file",
+        message: result.message,
       });
       return;
     }
 
-    const resumeUrl = sanitizeResumeUrl(
-      typeof req.body.resumeUrl === "string"
-        ? req.body.resumeUrl.trim()
-        : String(req.body.resumeUrl)
-    );
-    const resumePublicId =
-      typeof req.body.resumePublicId === "string" && req.body.resumePublicId.trim()
-        ? sanitizeResumePublicId(req.body.resumePublicId.trim())
-        : null;
-
-    const rawFileName =
-      typeof req.body.resumeFileName === "string" && req.body.resumeFileName.trim()
-        ? path.basename(req.body.resumeFileName.trim())
-        : "resume.pdf";
-    const fileName = sanitizeResumeFilename(rawFileName) || "resume.pdf";
-
-    const updated = await ResumeAsset.findOneAndUpdate(
-      { singletonKey: RESUME_ASSET_SINGLETON_KEY },
-      {
-        $set: {
-          singletonKey: RESUME_ASSET_SINGLETON_KEY,
-          resumeUrl,
-          resumePublicId,
-          fileName,
-        },
-      },
-      { new: true, upsert: true, runValidators: true }
-    );
-
-    // Best-effort sync to SiteConfig if one already exists (never create an incomplete SiteConfig)
-    await SiteConfig.findOneAndUpdate(
-      {},
-      {
-        $set: {
-          resumeUrl,
-          ...(resumePublicId ? { resumePublicId } : {}),
-        },
-      }
-    ).catch(() => {
-      // Safe swallow so ResumeAsset upload succeeds independently of SiteConfig
-    });
-
-    const updatedAt = updated.updatedAt ? updated.updatedAt.toISOString() : new Date().toISOString();
-
     res.status(200).json({
       success: true,
       message: "Resume PDF uploaded successfully",
-      url: updated.resumeUrl,
-      fileName: updated.fileName,
-      updatedAt,
-      data: {
-        url: updated.resumeUrl,
-        fileName: updated.fileName,
-        updatedAt,
-      },
+      url: result.resume.url,
+      fileName: result.resume.fileName,
+      updatedAt: result.resume.updatedAt,
+      data: result.resume,
     });
   } catch (error) {
     await cleanupUploadedResume(req);
@@ -558,44 +467,22 @@ export const deleteAdminResume = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const existing = await ResumeAsset.findOne({
-      singletonKey: RESUME_ASSET_SINGLETON_KEY,
-    });
-
-    if (existing?.resumePublicId) {
-      try {
-        await cloudinary.uploader.destroy(
-          sanitizeResumePublicId(existing.resumePublicId)
-        );
-      } catch {
-        // Best-effort remote deletion so clearing the DB record is never blocked
-      }
+    const result = await deleteResumeFromSiteConfig();
+    if (!result.ok) {
+      res.status(result.status).json({
+        success: false,
+        message: result.message,
+      });
+      return;
     }
-
-    await ResumeAsset.findOneAndUpdate(
-      { singletonKey: RESUME_ASSET_SINGLETON_KEY },
-      {
-        $set: {
-          singletonKey: RESUME_ASSET_SINGLETON_KEY,
-          resumeUrl: null,
-          resumePublicId: null,
-          fileName: "resume.pdf",
-        },
-      },
-      { new: true, upsert: true }
-    );
 
     res.status(200).json({
       success: true,
       message: "Resume PDF removed successfully",
-      url: null,
-      fileName: "resume.pdf",
-      updatedAt: null,
-      data: {
-        url: null,
-        fileName: "resume.pdf",
-        updatedAt: null,
-      },
+      url: result.resume.url,
+      fileName: result.resume.fileName,
+      updatedAt: result.resume.updatedAt,
+      data: result.resume,
     });
   } catch (error) {
     next(error);
@@ -675,9 +562,13 @@ export const updateAdminMessage = async (
       return;
     }
 
-    // If read is omitted, toggle the current value
-    const existing = await ContactMessage.findById(id);
-    if (!existing) {
+    // If read is omitted, atomically toggle the current value in MongoDB
+    const toggled = await ContactMessage.findByIdAndUpdate(
+      id,
+      [{ $set: { read: { $not: "$read" } } }],
+      { new: true }
+    );
+    if (!toggled) {
       res.status(404).json({
         success: false,
         message: "Message not found",
@@ -685,12 +576,9 @@ export const updateAdminMessage = async (
       return;
     }
 
-    existing.read = !existing.read;
-    await existing.save();
-
     res.status(200).json({
       success: true,
-      data: existing,
+      data: toggled,
     });
   } catch (error) {
     next(error);

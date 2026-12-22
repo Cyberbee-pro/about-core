@@ -85,9 +85,11 @@ export const normalizeHttpUrl = (urlString: unknown): string | null => {
   return isValidHttpUrl(urlString) ? (urlString as string).trim() : null;
 };
 
+const DOMAIN_LABEL_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+
 /**
  * Validates an email address without nested-quantifier regexes (ReDoS-safe).
- * Enforces max length 180 chars and rejects whitespace/control characters.
+ * Enforces max length 180 chars, valid ASCII domain labels, and rejects whitespace/control characters.
  */
 export const isValidEmail = (email: unknown): boolean => {
   if (typeof email !== "string") return false;
@@ -104,8 +106,10 @@ export const isValidEmail = (email: unknown): boolean => {
   if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return false;
   if (domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) return false;
 
-  const dotIndex = domain.lastIndexOf(".");
-  if (dotIndex <= 0 || domain.length - dotIndex - 1 < 2) return false;
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  if (labels.some((label) => !DOMAIN_LABEL_REGEX.test(label))) return false;
+  if (labels[labels.length - 1].length < 2) return false;
   return true;
 };
 

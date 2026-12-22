@@ -34,14 +34,21 @@ function parsePositions(val: unknown): { positions?: IExperiencePosition[]; erro
 function parseSkills(val: unknown): { skills?: Types.ObjectId[]; error?: string } {
   let rawIds: string[] = [];
   if (typeof val === "string") {
-    try {
-      const parsed: unknown = JSON.parse(val);
-      if (!Array.isArray(parsed)) {
-        return { error: "skills must be an array of valid ObjectIds" };
+    const trimmed = val.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (!Array.isArray(parsed)) {
+          return { error: "skills must be an array of valid ObjectIds" };
+        }
+        rawIds = parsed.map((s) => String(s).trim()).filter(Boolean);
+      } catch {
+        return { error: "skills must be a valid JSON array of ObjectIds" };
       }
-      rawIds = parsed.map((s) => String(s).trim()).filter(Boolean);
-    } catch {
-      rawIds = val
+    } else if (trimmed.startsWith("{")) {
+      return { error: "skills must be an array of valid ObjectIds" };
+    } else {
+      rawIds = trimmed
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);

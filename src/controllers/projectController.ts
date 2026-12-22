@@ -576,14 +576,21 @@ export interface ProjectQueryParams {
 function parseSkillObjectIds(raw: unknown): { skills?: Types.ObjectId[]; error?: string } {
   let rawIds: string[] = [];
   if (typeof raw === "string") {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return { error: "skills must be an array of valid ObjectIds" };
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (!Array.isArray(parsed)) {
+          return { error: "skills must be an array of valid ObjectIds" };
+        }
+        rawIds = parsed.map((s) => String(s).trim()).filter(Boolean);
+      } catch {
+        return { error: "skills must be a valid JSON array of ObjectIds" };
       }
-      rawIds = parsed.map((s) => String(s).trim()).filter(Boolean);
-    } catch {
-      rawIds = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (trimmed.startsWith("{")) {
+      return { error: "skills must be an array of valid ObjectIds" };
+    } else {
+      rawIds = trimmed.split(",").map((s) => s.trim()).filter(Boolean);
     }
   } else if (Array.isArray(raw)) {
     for (const item of raw) {

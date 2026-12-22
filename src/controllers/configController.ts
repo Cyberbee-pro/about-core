@@ -1,14 +1,278 @@
+import path from "path";
 import mongoose from "mongoose";
 import { Request, Response, NextFunction } from "express";
-import { SiteConfig, IPfpItem } from "../models/SiteConfig";
+import cloudinary from "../config/cloudinary";
+import { SiteConfig, IPfpItem, ISiteConfig } from "../models/SiteConfig";
+import { SocialLink } from "../models/SocialLink";
 import {
   sanitizeResumePublicId,
   hasUploadedResumeFile,
   cleanupUploadedResume,
 } from "../middlewares/uploadMiddleware";
-import { isValidHttpUrl } from "../utils/stringUtils";
+import {
+  isValidHttpUrl,
+  sanitizeResumeFilename,
+  sanitizeResumeUrl,
+} from "../utils/stringUtils";
 
 export { hasUploadedResumeFile, cleanupUploadedResume };
+
+export interface ResumeMeta {
+  url: string | null;
+  fileName: string;
+  updatedAt: string | null;
+}
+
+export const formatResumeMeta = (
+  config: (Partial<ISiteConfig> & Record<string, unknown>) | null
+): ResumeMeta => {
+  if (!config) {
+    return {
+      url: null,
+      fileName: "resume.pdf",
+      updatedAt: null,
+    };
+  }
+
+  const rawUrl =
+    typeof config.resumeUrl === "string" && config.resumeUrl.trim()
+      ? config.resumeUrl.trim()
+      : typeof config.resumeDriveUrl === "string" && config.resumeDriveUrl.trim()
+        ? config.resumeDriveUrl.trim()
+        : null;
+
+  const fileName =
+    typeof config.resumeFileName === "string" && config.resumeFileName.trim()
+      ? config.resumeFileName.trim()
+      : "resume.pdf";
+
+  const rawTimestamp = config.resumeUpdatedAt ?? config.updatedAt;
+  const updatedAt =
+    rawUrl && rawTimestamp ? new Date(rawTimestamp as Date | string).toISOString() : null;
+
+  return {
+    url: rawUrl,
+    fileName,
+    updatedAt,
+  };
+};
+
+export const loadPublicConnectAndConfig = async (): Promise<{
+  config: (Record<string, unknown> & { resumeUrl: string | null }) | null;
+  socials: Array<Record<string, unknown>>;
+  resume: ResumeMeta;
+}> => {
+  const [rawConfig, rawSocials] = await Promise.all([
+    SiteConfig.findOne().lean(),
+    SocialLink.find({ visible: true }).sort({ order: 1, createdAt: 1 }).lean(),
+  ]);
+
+  const socials = (Array.isArray(rawSocials) ? rawSocials : []).map((doc) => {
+    const plain = doc as unknown as Record<string, unknown>;
+    return {
+      ...plain,
+      id: plain._id !== undefined ? String(plain._id) : plain.id,
+    };
+  });
+
+  if (!rawConfig) {
+    return {
+      config: null,
+      socials,
+      resume: formatResumeMeta(null),
+    };
+  }
+
+  const normalized = { ...(rawConfig as unknown as Record<string, unknown>) };
+  if (
+    !normalized.resumeUrl &&
+    typeof normalized.resumeDriveUrl === "string" &&
+    normalized.resumeDriveUrl
+  ) {
+    normalized.resumeUrl = normalized.resumeDriveUrl;
+  }
+  const resumeUrl =
+    typeof normalized.resumeUrl === "string" && normalized.resumeUrl.trim()
+      ? normalized.resumeUrl.trim()
+      : null;
+  normalized.resumeUrl = resumeUrl;
+
+  const resume = formatResumeMeta(normalized as Partial<ISiteConfig> & Record<string, unknown>);
+  return {
+    config: normalized as Record<string, unknown> & { resumeUrl: string | null },
+    socials,
+    resume,
+  };
+};
+
+export type SaveUploadedResumeResult =
+  | {
+      ok: true;
+      updatedConfig: ISiteConfig;
+      resume: ResumeMeta;
+      resumeUrl: string;
+      resumePublicId: string | null;
+      resumeFileName: string;
+      resumeUpdatedAt: Date;
+    }
+  | {
+      ok: false;
+      status: 400 | 404;
+      message: string;
+    };
+
+export const saveUploadedResumeToSiteConfig = async (
+  req: Request
+): Promise<SaveUploadedResumeResult> => {
+  const hasUploadedResume = hasUploadedResumeFile(req);
+
+  if (!hasUploadedResume || !req.body.resumeUrl) {
+    await cleanupUploadedResume(req);
+    return {
+      ok: false,
+      status: 400,
+      message:
+        "No resume PDF file uploaded. Accepted multipart fields: resume, resumeFile, resumePdf, pdf, file",
+    };
+  }
+
+  const resumeUrl = sanitizeResumeUrl(
+    typeof req.body.resumeUrl === "string"
+      ? req.body.resumeUrl.trim()
+      : String(req.body.resumeUrl)
+  );
+  const ownedPublicId =
+    typeof req.uploadedResumePublicId === "string" && req.uploadedResumePublicId.trim()
+      ? sanitizeResumePublicId(req.uploadedResumePublicId.trim())
+      : typeof req.body.resumePublicId === "string" && req.body.resumePublicId.trim()
+        ? sanitizeResumePublicId(req.body.resumePublicId.trim())
+        : null;
+
+  const rawFileName =
+    typeof req.body.resumeFileName === "string" && req.body.resumeFileName.trim()
+      ? path.basename(req.body.resumeFileName.trim())
+      : "resume.pdf";
+  const resumeFileName = sanitizeResumeFilename(rawFileName) || "resume.pdf";
+  const resumeUpdatedAt = new Date();
+
+  const existingBefore = await SiteConfig.findOne().lean();
+  const oldPublicId =
+    existingBefore &&
+    typeof existingBefore.resumePublicId === "string" &&
+    existingBefore.resumePublicId.trim()
+      ? sanitizeResumePublicId(existingBefore.resumePublicId.trim())
+      : null;
+
+  const setFields: Record<string, unknown> = {
+    resumeUrl,
+    resumeFileName,
+    resumeUpdatedAt,
+  };
+  if (ownedPublicId) {
+    setFields.resumePublicId = ownedPublicId;
+  }
+
+  const updatedConfig = await SiteConfig.findOneAndUpdate(
+    {},
+    { $set: setFields },
+    { new: true }
+  );
+
+  if (!updatedConfig) {
+    await cleanupUploadedResume(req);
+    return {
+      ok: false,
+      status: 404,
+      message:
+        "Site configuration not found. Create configuration before uploading a resume.",
+    };
+  }
+
+  // Upload is now persisted; clear rollback handle so nothing destroys the active PDF
+  req.uploadedResumePublicId = undefined;
+
+  // Best-effort cleanup of replaced remote asset ONLY after DB update succeeded
+  if (oldPublicId && oldPublicId !== ownedPublicId) {
+    try {
+      await cloudinary.uploader.destroy(oldPublicId);
+    } catch {
+      // Best-effort remote cleanup so the successful upload response is preserved
+    }
+  }
+
+  const resume: ResumeMeta = {
+    url: resumeUrl,
+    fileName: resumeFileName,
+    updatedAt: resumeUpdatedAt.toISOString(),
+  };
+
+  return {
+    ok: true,
+    updatedConfig,
+    resume,
+    resumeUrl,
+    resumePublicId: ownedPublicId,
+    resumeFileName,
+    resumeUpdatedAt,
+  };
+};
+
+export type DeleteResumeResult =
+  | {
+      ok: true;
+      resume: ResumeMeta;
+    }
+  | {
+      ok: false;
+      status: 404;
+      message: string;
+    };
+
+export const deleteResumeFromSiteConfig = async (): Promise<DeleteResumeResult> => {
+  // Clear SiteConfig fields FIRST so a failed Cloudinary destroy never leaves a dangling URL
+  const previousConfig = await SiteConfig.findOneAndUpdate(
+    {},
+    {
+      $set: {
+        resumeUrl: null,
+        resumePublicId: null,
+        resumeFileName: "resume.pdf",
+        resumeUpdatedAt: null,
+      },
+    },
+    { new: false }
+  );
+
+  if (!previousConfig) {
+    return {
+      ok: false,
+      status: 404,
+      message: "Site configuration not found.",
+    };
+  }
+
+  if (
+    typeof previousConfig.resumePublicId === "string" &&
+    previousConfig.resumePublicId.trim()
+  ) {
+    try {
+      await cloudinary.uploader.destroy(
+        sanitizeResumePublicId(previousConfig.resumePublicId.trim())
+      );
+    } catch {
+      // Best-effort remote deletion so clearing the DB record is never blocked
+    }
+  }
+
+  return {
+    ok: true,
+    resume: {
+      url: null,
+      fileName: "resume.pdf",
+      updatedAt: null,
+    },
+  };
+};
 
 const parseJobTitles = (input: unknown): string[] | undefined => {
   if (typeof input === "string") {
@@ -51,7 +315,7 @@ export const getSiteConfig = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const config = await SiteConfig.findOne();
+    const { config, socials, resume } = await loadPublicConnectAndConfig();
 
     if (!config) {
       res.status(404).json({
@@ -61,15 +325,15 @@ export const getSiteConfig = async (
       return;
     }
 
-    // Safety fallback for legacy or mocked documents: ensure resumeUrl is populated
-    const legacyDoc = config as unknown as Record<string, unknown>;
-    if (!config.resumeUrl && typeof legacyDoc.resumeDriveUrl === "string" && legacyDoc.resumeDriveUrl) {
-      config.resumeUrl = legacyDoc.resumeDriveUrl;
-    }
-
     res.status(200).json({
       success: true,
-      data: config,
+      socials,
+      resume,
+      data: {
+        ...config,
+        socials,
+        resume,
+      },
     });
   } catch (error) {
     next(error);
@@ -371,42 +635,11 @@ export const uploadResume = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const hasUploadedResume = hasUploadedResumeFile(req);
-
-    if (!hasUploadedResume || !req.body.resumeUrl) {
-      await cleanupUploadedResume(req);
-      res.status(400).json({
+    const result = await saveUploadedResumeToSiteConfig(req);
+    if (!result.ok) {
+      res.status(result.status).json({
         success: false,
-        message: "No resume PDF file uploaded. Accepted multipart fields: resume, resumeFile, resumePdf, pdf",
-      });
-      return;
-    }
-
-    const resumeUrl = typeof req.body.resumeUrl === "string"
-      ? req.body.resumeUrl.trim()
-      : req.body.resumeUrl;
-    const cleanResumePublicId = typeof req.body.resumePublicId === "string"
-      ? sanitizeResumePublicId(req.body.resumePublicId.trim())
-      : req.body.resumePublicId;
-
-    const setFields: Record<string, unknown> = {
-      resumeUrl,
-    };
-    if (cleanResumePublicId) {
-      setFields.resumePublicId = cleanResumePublicId;
-    }
-
-    const updatedConfig = await SiteConfig.findOneAndUpdate(
-      {},
-      { $set: setFields },
-      { new: true }
-    );
-
-    if (!updatedConfig) {
-      await cleanupUploadedResume(req);
-      res.status(404).json({
-        success: false,
-        message: "Site configuration not found. Create configuration before uploading a resume.",
+        message: result.message,
       });
       return;
     }
@@ -414,9 +647,11 @@ export const uploadResume = async (
     res.status(200).json({
       success: true,
       message: "Resume PDF uploaded successfully",
-      data: updatedConfig,
-      resumeUrl,
-      resumePublicId: cleanResumePublicId,
+      data: result.updatedConfig,
+      resumeUrl: result.resumeUrl,
+      resumePublicId: result.resumePublicId,
+      resumeFileName: result.resumeFileName,
+      resumeUpdatedAt: result.resume.updatedAt,
     });
   } catch (error) {
     await cleanupUploadedResume(req);

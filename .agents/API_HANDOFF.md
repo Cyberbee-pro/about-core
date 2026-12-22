@@ -55,6 +55,7 @@ HTTP Request
   - **Allowed Headers**: `Content-Type`, `Authorization`, `x-admin-token`.
   - **Credentials**: `true` (`Access-Control-Allow-Credentials: true`) for explicit allowed origin matches; `false` when wildcard `*` is configured.
   - **Rejected Origins**: Return HTTP `403 Forbidden` with `{ "success": false, "message": "Not allowed by CORS" }`.
+  - **Proxy / `trust proxy` (`TRUST_PROXY`)**: Configured via `process.env.TRUST_PROXY` (`"false"`/`"0"` → `false`, `"true"` → `true`, non-negative integer → hop count, else string or comma-separated proxy/subnet list). Defaults to `1` when `VERCEL=1`, otherwise `false`. Verify this matches your live reverse-proxy ingress hops so `express-rate-limit` client IP resolution cannot be spoofed or mis-bucketed (live ingress topology cannot be verified from repo code alone).
 - **URL Validation Rules**:
   - Every URL string written to the database (when provided and non-empty) is strictly validated via WHATWG `new URL` and must use an absolute `http:` or `https:` protocol.
   - Dangerous protocols (`javascript:`, `data:`, `vbscript:`, `file:`, `ftp:`), protocol-relative URLs (`//host`), relative paths, embedded whitespace, and control characters (`\x00-\x1f`, `\x7f`) are rejected with `400 Bad Request` naming the offending field.
@@ -156,13 +157,13 @@ HTTP Request
 | `PUT` | `/api/v1/experiences/:id` | Admin | JSON / Multipart | Update experience by MongoDB ObjectId. Accepts uploads. |
 | `DELETE` | `/api/v1/experiences/:id` | Admin | `application/json` | Delete experience by MongoDB ObjectId. |
 | **Site Configuration** | | | | |
-| `GET` | `/api/v1/config` | Public | `application/json` | Get global site config (name, profile picture, history, job titles, bio, resume). |
+| `GET` | `/api/v1/config` | Public | `application/json` | Get global site config plus unified visible `socials` and `resume` (`url`, `fileName`, `updatedAt`) loaded via `Promise.all` + `.lean()`. |
 | `POST` | `/api/v1/config` | Admin | JSON / Multipart | Create initial site config. Accepts image upload on `pfp`, `pfpUrl`, or `image`. |
 | `PUT` | `/api/v1/config` | Admin | JSON / Multipart | Update or upsert site config. Handles new avatar uploads (appends to history) or reusing historical avatars. |
 | **Admin Request Logs** | | | | |
 | `GET` | `/api/v1/admin/logs` | Admin | `application/json` | Query and filter persisted HTTP request logs with date/level filters and pagination. |
 | **Connect / Footer (Public)** | | | | |
-| `GET` | `/api/v1/connect` | Public | `application/json` | Return visible social links (sorted by `order` asc) and active resume metadata (`url`, `fileName`, `updatedAt`). |
+| `GET` | `/api/v1/connect` | Public | `application/json` | Thin alias sharing the `GET /api/v1/config` loader; returns `{ socials, resume }` (visible socials sorted by `order` asc + `SiteConfig` resume metadata). |
 | `POST` | `/api/v1/contact` | Public | `application/json` | Rate-limited (`5 req / 15 min / IP`) contact form submission with optional honeypot check. |
 | **Admin Socials** | | | | |
 | `GET` | `/api/v1/admin/socials` | Admin | `application/json` | List all social links (including hidden) sorted by `{ order: 1, createdAt: 1 }`. |
@@ -170,8 +171,8 @@ HTTP Request
 | `PATCH` | `/api/v1/admin/socials/:id` | Admin | `application/json` | Partially update or reorder a social link by ObjectId. |
 | `DELETE` | `/api/v1/admin/socials/:id` | Admin | `application/json` | Delete a social link by ObjectId. |
 | **Admin Resume** | | | | |
-| `POST` | `/api/v1/admin/resume` | Admin | Multipart (`<= 15 MB`) | Upload a PDF resume (`%PDF-` magic-byte verified) to Cloudinary, update `ResumeAsset` singleton, and best-effort sync `SiteConfig.resumeUrl`. |
-| `DELETE` | `/api/v1/admin/resume` | Admin | `application/json` | Best-effort remove resume asset from Cloudinary and set `ResumeAsset.resumeUrl` to `null`. |
+| `POST` | `/api/v1/admin/resume` | Admin | Multipart (`<= 15 MB`) | Upload a PDF resume (`%PDF-` magic-byte verified) via the shared `SiteConfig` helper (`404` if no `SiteConfig` exists). |
+| `DELETE` | `/api/v1/admin/resume` | Admin | `application/json` | Clear `SiteConfig` resume fields to `null` first, then best-effort remove the old asset from Cloudinary (`404` if no `SiteConfig` exists). |
 | **Admin Messages** | | | | |
 | `GET` | `/api/v1/admin/messages` | Admin | `application/json` | List contact messages newest first with `unreadCount`. |
 | `PATCH` | `/api/v1/admin/messages/:id` | Admin | `application/json` | Set explicit boolean `read` or toggle `read` when omitted. |
@@ -488,7 +489,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 #### Upload Limits & Storage Constraints
 - **MIME Types**: Images only (`image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`). Videos, SVGs, 3D GLB models, or any non-image files return `400 Bad Request` with immediate rollback.
-- **File Size**: Non-video uploads (`image`, `galleryImages`, `galleryImage`, `threeDModel`, PDFs, etc.) are configurable via `CL_MAX_SIZE` in MB (defaults to `10` MB / `10485760` bytes per file when unset or invalid). Video uploads (`videoDemo`) are configurable via `CL_VIDEO_MAX_SIZE` in MB (defaults to `100` MB / `104857600` bytes). Oversized uploads return `413 Payload Too Large`.
+- **File Size**: Non-video uploads (`image`, `galleryImages`, `galleryImage`, `threeDModel`, etc.) are configurable via `CL_MAX_SIZE` in MB (defaults to `10` MB / `10485760` bytes per file when unset or invalid). **Exception**: `POST /api/v1/admin/resume` accepts PDFs up to `CL_RESUME_MAX_SIZE` in MB (defaults to `15` MB / `15728640` bytes). Video uploads (`videoDemo`) are configurable via `CL_VIDEO_MAX_SIZE` in MB (defaults to `100` MB / `104857600` bytes). Oversized uploads return `413 Payload Too Large`.
 - **Batch Size**: Max 10 files per request.
 - **Item Limit**: Max 30 gallery items per project and max 30 gallery items per version. Requests that would exceed 30 items return `400 Bad Request`, reject the mutation, and roll back any uploaded Cloudinary assets.
 - **Rollback Guarantee**: In any failed request (`400`, `404`, `409`, `500`, limit exceeded), uploaded Cloudinary files are destroyed with `{ resource_type: "image" }`. On success, no assets are destroyed. Deleting or replacing gallery items retains the Cloudinary assets.
@@ -1165,16 +1166,17 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 #### `GET /api/v1/connect`
 - **Access**: Public
 - **Behavior**:
-  - Returns only `SocialLink` records with `visible: true`, sorted by `{ order: 1, createdAt: 1 }`.
-  - Reads the `ResumeAsset` singleton (`singletonKey: "default"`). If no `ResumeAsset` document exists yet, falls back to `SiteConfig.resumeUrl` (`fileName: "resume.pdf"`). Once `DELETE /api/v1/admin/resume` runs (leaving `ResumeAsset.resumeUrl: null`), returns `resume.url: null` and `resume.updatedAt: null` rather than falling back to a stale `SiteConfig.resumeUrl`.
+  - Thin alias calling the exact same `loadPublicConnectAndConfig()` helper as `GET /api/v1/config` (`Promise.all` + `.lean()` over `SiteConfig` and visible `SocialLink` sorted by `{ order: 1, createdAt: 1 }`).
+  - Explicitly maps `id: String(doc._id)` onto each lean `SocialLink` record.
+  - `SiteConfig` is the single source of truth for resume state (`resumeUrl`, `resumePublicId`, `resumeFileName`, `resumeUpdatedAt`). `resume.url` is `null` **only** when no `SiteConfig` exists or the resume is unset/deleted — never for existing active resume assets.
 - **Response (`200 OK`)**:
   ```json
   {
     "success": true,
     "socials": [
       {
-        "id": "665f...",
-        "_id": "665f...",
+        "id": "665f1a2b3c4d5e6f7a8b9c0d",
+        "_id": "665f1a2b3c4d5e6f7a8b9c0d",
         "label": "GitHub",
         "url": "https://github.com/example",
         "platform": "github",
@@ -1186,13 +1188,30 @@ Tags are free-form strings validated and normalized strictly in this sequential 
       }
     ],
     "resume": {
-      "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1.pdf",
+      "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1797940894860_ab12cd.pdf",
       "fileName": "resume.pdf",
       "updatedAt": "2026-12-22T12:00:00.000Z"
     },
     "data": {
-      "socials": [ ... ],
-      "resume": { ... }
+      "socials": [
+        {
+          "id": "665f1a2b3c4d5e6f7a8b9c0d",
+          "_id": "665f1a2b3c4d5e6f7a8b9c0d",
+          "label": "GitHub",
+          "url": "https://github.com/example",
+          "platform": "github",
+          "icon": "github",
+          "order": 1,
+          "visible": true,
+          "createdAt": "2026-12-22T12:00:00.000Z",
+          "updatedAt": "2026-12-22T12:00:00.000Z"
+        }
+      ],
+      "resume": {
+        "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1797940894860_ab12cd.pdf",
+        "fileName": "resume.pdf",
+        "updatedAt": "2026-12-22T12:00:00.000Z"
+      }
     }
   }
   ```
@@ -1241,17 +1260,18 @@ Tags are free-form strings validated and normalized strictly in this sequential 
   - PDF-only `fileFilter` (`application/pdf` or `.pdf` extension; non-PDF returns `400`).
   - `%PDF-` magic-byte header check (`isPdfBuffer`; spoofed files return `400` before uploading to Cloudinary).
   - Max size `15 MB` by default via `CL_RESUME_MAX_SIZE` (env var in MB, documented in `.env.example`). Oversized uploads return `413` with `{ "success": false, "message": "File size exceeds the maximum allowed limit of 15 MB" }` (via `req.uploadFieldMaxMb`).
-- **Behavior**: Stores PDF via existing Cloudinary pipeline (`portfolio/site_config/resume`, `resource_type: "auto"`, sequential `resume_date_<n>` public ID), upserts the `ResumeAsset` singleton, and best-effort syncs `SiteConfig.resumeUrl` / `resumePublicId` if a `SiteConfig` document already exists. Rolls back Cloudinary upload on failure.
+  - Client-supplied `resumePublicId` is stripped across all aliases; `cleanupUploadedResume` only destroys a request-owned `req.uploadedResumePublicId` set after Cloudinary confirms upload.
+- **Behavior**: Uses collision-free `getUniquePublicId("resume_date")` (with bounded retry on duplicate errors under `overwrite: false`) in `portfolio/site_config/resume` (`resource_type: "auto"`), then saves strictly to `SiteConfig` via the shared `saveUploadedResumeToSiteConfig` helper (shared with legacy `POST /api/v1/config/resume`). Returns `404` (`"Site configuration not found. Create configuration before uploading a resume."`) if no `SiteConfig` exists, rolling back the newly uploaded asset. Best-effort destroys the previous `resumePublicId` only after the DB update succeeds.
 - **Response (`200 OK`)**:
   ```json
   {
     "success": true,
     "message": "Resume PDF uploaded successfully",
-    "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1.pdf",
+    "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1797940894860_ab12cd.pdf",
     "fileName": "my-cv.pdf",
     "updatedAt": "2026-12-22T12:00:00.000Z",
     "data": {
-      "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1.pdf",
+      "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1797940894860_ab12cd.pdf",
       "fileName": "my-cv.pdf",
       "updatedAt": "2026-12-22T12:00:00.000Z"
     }
@@ -1260,7 +1280,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 #### `DELETE /api/v1/admin/resume`
 - **Access**: Admin
-- **Behavior**: Best-effort deletes the stored `resumePublicId` from Cloudinary, then upserts `ResumeAsset` with `{ resumeUrl: null, resumePublicId: null, fileName: "resume.pdf" }` so `GET /api/v1/connect` returns `url: null`.
+- **Behavior**: Clears `SiteConfig` fields (`resumeUrl: null`, `resumePublicId: null`, `resumeFileName: "resume.pdf"`, `resumeUpdatedAt: null`) **first** via `deleteResumeFromSiteConfig` (`404` `"Site configuration not found."` if no `SiteConfig` exists), then best-effort calls `cloudinary.uploader.destroy(oldPublicId)` if one was stored.
 - **Response (`200 OK`)**:
   ```json
   {
@@ -1279,7 +1299,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 #### `PATCH /api/v1/admin/messages/:id`
 - **Access**: Admin
-- **Behavior**: If `req.body.read` is provided, validates boolean (`true`/`false`/`"true"`/`"false"`, else `400`) and updates it; if `read` is omitted, toggles the stored boolean. Invalid ObjectId returns `400`; missing ID returns `404`.
+- **Behavior**: If `req.body.read` is provided, validates boolean (`true`/`false`/`"true"`/`"false"`, else `400`) and updates it; if `read` is omitted, atomically toggles `read` via MongoDB update pipeline (`[{ $set: { read: { $not: "$read" } } }]`). Invalid ObjectId returns `400`; missing ID returns `404`.
 - **Response (`200 OK`)**: `{ "success": true, "data": ContactMessage }`.
 
 #### `DELETE /api/v1/admin/messages/:id`
@@ -1335,8 +1355,8 @@ All media uploads are buffered in memory (`CL_MAX_SIZE` default `10` MB for non-
 | | `mediaUrls` | `portfolio/experiences/<tag>/<orgSlug>/media` | `experience_media_<n>` |
 | | `certificateUrls` | `portfolio/experiences/<tag>/<orgSlug>/certificates` | `experience_certificate_<n>` |
 | **People** | `profilePicUrl` | `portfolio/people/<derivedName>` | `<derivedName>` |
-| **Site Config** | `pfp`, `pfpUrl`, `image` | `portfolio/site_config` | `pfp_<timestamp>` |
-| **Resume Asset** | `resume`, `resumeFile`, `resumePdf`, `pdf`, `file` | `portfolio/site_config/resume` | `resume_date_<n>` |
+| **Site Config / Resume** | `pfp`, `pfpUrl`, `image` | `portfolio/site_config` | `pfp_<timestamp>` |
+| | `resume`, `resumeFile`, `resumePdf`, `pdf`, `file` | `portfolio/site_config/resume` | `resume_date_<timestamp>_<random>` (unique, bounded retry) |
 
 - **Sequential Naming**: Assets using `<base>_<n>` query existing files via the Cloudinary Search API and pick `<base>_<max+1>` (cached per request). If the Search API is unavailable, it falls back to timestamp-based naming (`<base>_<timestamp>`).
 
@@ -1533,8 +1553,10 @@ export interface ISiteConfig {
   pfpPublicId?: string;
   pfpHistory: IPfpItem[];
   jobTitles: string[];
-  resumeUrl: string;
-  resumePublicId?: string;
+  resumeUrl: string | null;
+  resumePublicId?: string | null;
+  resumeFileName: string;          // default "resume.pdf", max 200 chars
+  resumeUpdatedAt?: Date | null;
   statusMessage: string;
   bioSummary: string;
   createdAt: Date;
@@ -1592,19 +1614,8 @@ export interface ISiteSocialLink {
 }
 ```
 
-### 7.10 Resume Asset (`ResumeAsset`)
-Singleton document keyed by `singletonKey: "default"`.
-```ts
-export interface IResumeAsset {
-  _id: string;
-  singletonKey: "default";
-  resumeUrl: string | null;
-  resumePublicId?: string | null;
-  fileName: string;   // default "resume.pdf", max 200 chars
-  createdAt: Date;
-  updatedAt: Date;
-}
-```
+### 7.10 Resume Asset (Retired — Unified onto `SiteConfig`)
+The standalone `ResumeAsset` collection/model has been removed. Resume state (`resumeUrl`, `resumePublicId`, `resumeFileName`, `resumeUpdatedAt`) lives directly on `SiteConfig` (Section `7.6`) as the single source of truth shared by `GET /api/v1/config`, `GET /api/v1/connect`, `POST /api/v1/config/resume`, `POST /api/v1/admin/resume`, and `DELETE /api/v1/admin/resume`.
 
 ### 7.11 Contact Message (`ContactMessage`)
 Indexes: `{ createdAt: -1 }`, `{ read: 1, createdAt: -1 }`.

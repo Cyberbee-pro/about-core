@@ -2,6 +2,7 @@ import request from "supertest";
 import { LogEntry } from "@/models/LogEntry";
 import { Project } from "@/models/Project";
 import { SiteConfig } from "@/models/SiteConfig";
+import { SocialLink } from "@/models/SocialLink";
 import { Writable } from "stream";
 
 // Set environment variables for tests
@@ -12,6 +13,7 @@ process.env.NODE_ENV = "test";
 jest.mock("@/models/LogEntry");
 jest.mock("@/models/Project");
 jest.mock("@/models/SiteConfig");
+jest.mock("@/models/SocialLink");
 jest.mock("@/config/db", () => ({
   connectDB: jest.fn().mockResolvedValue({}),
   disconnectDB: jest.fn().mockResolvedValue(undefined),
@@ -87,6 +89,14 @@ describe("about-core API & Middleware Integration Tests", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockUploadCalls.length = 0;
+    (SocialLink.find as jest.Mock).mockReturnValue({
+      sort: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue([]),
+      }),
+    });
+    (SiteConfig.findOne as jest.Mock).mockReturnValue({
+      lean: jest.fn().mockResolvedValue(null),
+    });
 
     // Re-establish search mock chaining after clearAllMocks
     mockApiSearch.expression.mockReturnValue(mockApiSearch);
@@ -656,7 +666,9 @@ describe("about-core API & Middleware Integration Tests", () => {
         bioSummary: "Full Stack Engineer",
       };
 
-      (SiteConfig.findOne as jest.Mock).mockResolvedValue(mockConfig);
+      (SiteConfig.findOne as jest.Mock).mockReturnValue({
+        lean: jest.fn().mockResolvedValue(mockConfig),
+      });
 
       const res = await request(app).get("/api/v1/config");
       expect(res.status).toBe(200);
@@ -669,7 +681,9 @@ describe("about-core API & Middleware Integration Tests", () => {
     });
 
     it("GET /api/v1/config returns 404 when no configuration exists", async () => {
-      (SiteConfig.findOne as jest.Mock).mockResolvedValue(null);
+      (SiteConfig.findOne as jest.Mock).mockReturnValue({
+        lean: jest.fn().mockResolvedValue(null),
+      });
 
       const res = await request(app).get("/api/v1/config");
       expect(res.status).toBe(404);
@@ -687,7 +701,9 @@ describe("about-core API & Middleware Integration Tests", () => {
         bioSummary: "Engineer bio",
       };
 
-      (SiteConfig.findOne as jest.Mock).mockResolvedValue(legacyConfig);
+      (SiteConfig.findOne as jest.Mock).mockReturnValue({
+        lean: jest.fn().mockResolvedValue(legacyConfig),
+      });
 
       const res = await request(app).get("/api/v1/config");
       expect(res.status).toBe(200);
@@ -1083,7 +1099,7 @@ describe("about-core API & Middleware Integration Tests", () => {
       );
       expect(resumeUploadCall).toBeDefined();
       expect(resumeUploadCall?.resource_type).toBe("auto");
-      expect(resumeUploadCall?.public_id).toBe("resume_date_1");
+      expect(resumeUploadCall?.public_id).toMatch(/^resume_date_\d+_[a-z0-9]+$/);
       expect(resumeUploadCall?.access_mode).toBeUndefined();
 
       // Verify MongoDB was updated with resumeUrl
@@ -1169,7 +1185,9 @@ describe("about-core API & Middleware Integration Tests", () => {
         {
           $set: {
             resumeUrl: "https://res.cloudinary.com/demo/auto/portfolio/site_config/resume/test_file",
-            resumePublicId: "portfolio/site_config/resume/resume_date_1",
+            resumePublicId: expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/),
+            resumeFileName: "resume.pdf",
+            resumeUpdatedAt: expect.any(Date),
           },
         },
         { new: true }
@@ -1180,7 +1198,7 @@ describe("about-core API & Middleware Integration Tests", () => {
       );
       expect(resumeUploadCall).toBeDefined();
       expect(resumeUploadCall?.resource_type).toBe("auto");
-      expect(resumeUploadCall?.public_id).toBe("resume_date_1");
+      expect(resumeUploadCall?.public_id).toMatch(/^resume_date_\d+_[a-z0-9]+$/);
       expect(resumeUploadCall?.access_mode).toBeUndefined();
       expect(mockDestroy).not.toHaveBeenCalled();
     });
@@ -1226,7 +1244,7 @@ describe("about-core API & Middleware Integration Tests", () => {
       expect(res.body.success).toBe(false);
       expect(res.body.message).toContain("Site configuration not found");
       expect(mockDestroy).toHaveBeenCalledWith(
-        "portfolio/site_config/resume/resume_date_1"
+        expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
       );
     });
 
@@ -1266,7 +1284,7 @@ describe("about-core API & Middleware Integration Tests", () => {
 
       expect(res.status).toBe(409);
       expect(mockDestroy).toHaveBeenCalledWith(
-        "portfolio/site_config/resume/resume_date_1"
+        expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
       );
     });
 
@@ -1288,7 +1306,7 @@ describe("about-core API & Middleware Integration Tests", () => {
 
       expect(res.status).toBe(400);
       expect(mockDestroy).toHaveBeenCalledWith(
-        "portfolio/site_config/resume/resume_date_1"
+        expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
       );
     });
 
@@ -1328,7 +1346,7 @@ describe("about-core API & Middleware Integration Tests", () => {
 
       expect(res.status).toBe(500);
       expect(mockDestroy).toHaveBeenCalledWith(
-        "portfolio/site_config/resume/resume_date_1"
+        expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
       );
     });
 
@@ -1349,7 +1367,7 @@ describe("about-core API & Middleware Integration Tests", () => {
 
       expect(res.status).toBe(400);
       expect(mockDestroy).toHaveBeenCalledWith(
-        "portfolio/site_config/resume/resume_date_1"
+        expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
       );
     });
 
@@ -1371,7 +1389,7 @@ describe("about-core API & Middleware Integration Tests", () => {
 
       expect(res.status).toBe(500);
       expect(mockDestroy).toHaveBeenCalledWith(
-        "portfolio/site_config/resume/resume_date_1"
+        expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
       );
     });
 
@@ -1389,7 +1407,7 @@ describe("about-core API & Middleware Integration Tests", () => {
 
       expect(res.status).toBe(500);
       expect(mockDestroy).toHaveBeenCalledWith(
-        "portfolio/site_config/resume/resume_date_1"
+        expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
       );
     });
 
@@ -2731,7 +2749,7 @@ describe("about-core API & Middleware Integration Tests", () => {
           { resource_type: "image" }
         );
         expect(mockDestroy).toHaveBeenCalledWith(
-          "portfolio/site_config/resume/resume_date_1"
+          expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
         );
       });
 
@@ -2827,7 +2845,7 @@ describe("about-core API & Middleware Integration Tests", () => {
         expect(res.status).toBe(400);
         expect(res.body.message).toContain("Selected profile picture does not match history or is mismatched");
         expect(mockDestroy).toHaveBeenCalledWith(
-          "portfolio/site_config/resume/resume_date_1"
+          expect.stringMatching(/^portfolio\/site_config\/resume\/resume_date_\d+_[a-z0-9]+$/)
         );
       });
 

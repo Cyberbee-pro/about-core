@@ -26,7 +26,26 @@ import adminMessageRoutes from "./routes/adminMessageRoutes";
 
 const app: Application = express();
 app.disable("x-powered-by");
-app.set("trust proxy", 1);
+const parseTrustProxy = (): boolean | number | string | string[] => {
+  const raw = process.env.TRUST_PROXY;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const trimmed = raw.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower === "false" || lower === "0") return false;
+    if (lower === "true") return true;
+    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    if (trimmed.includes(",")) {
+      return trimmed
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+    }
+    return trimmed;
+  }
+  return process.env.VERCEL === "1" ? 1 : false;
+};
+
+app.set("trust proxy", parseTrustProxy());
 
 const shouldSkipRateLimit = (): boolean =>
   process.env.NODE_ENV === "test" && process.env.ENABLE_RATE_LIMIT_IN_TEST !== "true";
