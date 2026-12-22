@@ -51,7 +51,7 @@ HTTP Request
     - **Production (`NODE_ENV=production`)**: If `CLIENT_ORIGIN` is unset or empty, the API fails closed. Any request with an `Origin` header receives `403 Forbidden`, and a single startup warning is logged.
     - **Development / Test (`NODE_ENV !== "production"`)**: If `CLIENT_ORIGIN` is unset or empty, requests from `localhost`, `127.0.0.1`, or `[::1]` on any port are permitted (with credentials). External origins are rejected with `403 Forbidden`.
   - **Wildcard `*`**: When `CLIENT_ORIGIN` explicitly includes `*`, responses return `Access-Control-Allow-Origin: *` with credentials disabled (`credentials: false`), strictly compliant with the W3C CORS specification.
-  - **Allowed Methods**: `GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`.
+  - **Allowed Methods**: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`.
   - **Allowed Headers**: `Content-Type`, `Authorization`, `x-admin-token`.
   - **Credentials**: `true` (`Access-Control-Allow-Credentials: true`) for explicit allowed origin matches; `false` when wildcard `*` is configured.
   - **Rejected Origins**: Return HTTP `403 Forbidden` with `{ "success": false, "message": "Not allowed by CORS" }`.
@@ -67,6 +67,8 @@ HTTP Request
     - **Experience**: `iconUrl`, `positions[].mediaUrls`, `positions[].certificateUrls`
     - **SiteConfig**: `pfpUrl`, `resumeUrl`
     - **Gallery**: `galleryImage` (PUT `/gallery/:imageId`)
+  - **URL Validation Notes**:
+    - **SocialLink**: `url` is validated with `isValidSocialUrl` (allows absolute `http:`, `https:`, or `mailto:` with a valid email address; rejects `javascript:`, `data:`, `vbscript:`, `file:`, `ftp:`, relative paths, whitespace, and control chars).
   - **Clearing Rule**: Empty strings (`""`) continue to clear optional fields without triggering URL validation.
   - Uploaded multipart files via Cloudinary middleware are unaffected as they receive validated `https://res.cloudinary.com/...` delivery URLs.
 - **Response Format**: All responses are JSON.
@@ -159,6 +161,21 @@ HTTP Request
 | `PUT` | `/api/v1/config` | Admin | JSON / Multipart | Update or upsert site config. Handles new avatar uploads (appends to history) or reusing historical avatars. |
 | **Admin Request Logs** | | | | |
 | `GET` | `/api/v1/admin/logs` | Admin | `application/json` | Query and filter persisted HTTP request logs with date/level filters and pagination. |
+| **Connect / Footer (Public)** | | | | |
+| `GET` | `/api/v1/connect` | Public | `application/json` | Return visible social links (sorted by `order` asc) and active resume metadata (`url`, `fileName`, `updatedAt`). |
+| `POST` | `/api/v1/contact` | Public | `application/json` | Rate-limited (`5 req / 15 min / IP`) contact form submission with optional honeypot check. |
+| **Admin Socials** | | | | |
+| `GET` | `/api/v1/admin/socials` | Admin | `application/json` | List all social links (including hidden) sorted by `{ order: 1, createdAt: 1 }`. |
+| `POST` | `/api/v1/admin/socials` | Admin | `application/json` | Create a social link (`label`, `url`, `platform`/`icon`, `order`, `visible`). |
+| `PATCH` | `/api/v1/admin/socials/:id` | Admin | `application/json` | Partially update or reorder a social link by ObjectId. |
+| `DELETE` | `/api/v1/admin/socials/:id` | Admin | `application/json` | Delete a social link by ObjectId. |
+| **Admin Resume** | | | | |
+| `POST` | `/api/v1/admin/resume` | Admin | Multipart (`<= 15 MB`) | Upload a PDF resume (`%PDF-` magic-byte verified) to Cloudinary, update `ResumeAsset` singleton, and best-effort sync `SiteConfig.resumeUrl`. |
+| `DELETE` | `/api/v1/admin/resume` | Admin | `application/json` | Best-effort remove resume asset from Cloudinary and set `ResumeAsset.resumeUrl` to `null`. |
+| **Admin Messages** | | | | |
+| `GET` | `/api/v1/admin/messages` | Admin | `application/json` | List contact messages newest first with `unreadCount`. |
+| `PATCH` | `/api/v1/admin/messages/:id` | Admin | `application/json` | Set explicit boolean `read` or toggle `read` when omitted. |
+| `DELETE` | `/api/v1/admin/messages/:id` | Admin | `application/json` | Delete a contact message by ObjectId. |
 
 ---
 
@@ -1143,6 +1160,135 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 ---
 
+### 4.10 Get in Touch / Footer (`/api/v1/connect`, `/api/v1/contact`, `/api/v1/admin/*`)
+
+#### `GET /api/v1/connect`
+- **Access**: Public
+- **Behavior**:
+  - Returns only `SocialLink` records with `visible: true`, sorted by `{ order: 1, createdAt: 1 }`.
+  - Reads the `ResumeAsset` singleton (`singletonKey: "default"`). If no `ResumeAsset` document exists yet, falls back to `SiteConfig.resumeUrl` (`fileName: "resume.pdf"`). Once `DELETE /api/v1/admin/resume` runs (leaving `ResumeAsset.resumeUrl: null`), returns `resume.url: null` and `resume.updatedAt: null` rather than falling back to a stale `SiteConfig.resumeUrl`.
+- **Response (`200 OK`)**:
+  ```json
+  {
+    "success": true,
+    "socials": [
+      {
+        "id": "665f...",
+        "_id": "665f...",
+        "label": "GitHub",
+        "url": "https://github.com/example",
+        "platform": "github",
+        "icon": "github",
+        "order": 1,
+        "visible": true,
+        "createdAt": "2026-12-22T12:00:00.000Z",
+        "updatedAt": "2026-12-22T12:00:00.000Z"
+      }
+    ],
+    "resume": {
+      "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1.pdf",
+      "fileName": "resume.pdf",
+      "updatedAt": "2026-12-22T12:00:00.000Z"
+    },
+    "data": {
+      "socials": [ ... ],
+      "resume": { ... }
+    }
+  }
+  ```
+
+#### `POST /api/v1/contact`
+- **Access**: Public (rate-limited via `contactLimiter`: `5` requests / `15` minutes / IP; `429 Too Many Requests` when exceeded; respects `ENABLE_RATE_LIMIT_IN_TEST` in test mode)
+- **Request Body (`application/json`)**:
+  - `name`: required trimmed string (`1–120` chars)
+  - `email`: required trimmed valid email string (`<= 180` chars, stored lowercased)
+  - `message`: required trimmed string (`1–4000` chars)
+  - `honeypot` / `website`: optional empty string. Non-empty string silently returns `201 { "success": true, "ok": true, "id": null }` without persisting to MongoDB. Non-string value returns `400 Bad Request`.
+- **Response (`201 Created`)**:
+  ```json
+  {
+    "success": true,
+    "ok": true,
+    "id": "665f...",
+    "data": { "id": "665f..." }
+  }
+  ```
+
+#### `GET /api/v1/admin/socials`
+- **Access**: Admin
+- **Response (`200 OK`)**: `{ "success": true, "count": <n>, "data": SocialLink[] }` sorted by `{ order: 1, createdAt: 1 }` (includes `visible: false`).
+
+#### `POST /api/v1/admin/socials`
+- **Access**: Admin
+- **Request Body (`application/json`)**: `label` (required, 1–80 chars), `url` (required, validated `http:`/`https:`/`mailto:`, max 500 chars), `platform` and/or `icon` (at least one required, 1–50 chars; missing field defaults to the other), `order` (optional integer, default `0`), `visible` (optional boolean, default `true`).
+- **Response (`201 Created`)**: `{ "success": true, "data": SocialLink }`.
+
+#### `PATCH /api/v1/admin/socials/:id`
+- **Access**: Admin
+- **Behavior**: Partial update / reorder (`label`, `url`, `platform`, `icon`, `order`, `visible`). Invalid ObjectId returns `400`; missing ID returns `404`.
+- **Response (`200 OK`)**: `{ "success": true, "data": SocialLink }`.
+
+#### `DELETE /api/v1/admin/socials/:id`
+- **Access**: Admin
+- **Behavior**: Deletes social link by ObjectId (`400` invalid ID, `404` not found).
+- **Response (`200 OK`)**: `{ "success": true, "data": SocialLink }`.
+
+#### `POST /api/v1/admin/resume`
+- **Access**: Admin
+- **Content-Type**: `multipart/form-data`
+- **Accepted Field Names**: `resume`, `resumeFile`, `resumePdf`, `pdf`, or `file` (maxCount `1` each).
+- **Validation & Limits**:
+  - PDF-only `fileFilter` (`application/pdf` or `.pdf` extension; non-PDF returns `400`).
+  - `%PDF-` magic-byte header check (`isPdfBuffer`; spoofed files return `400` before uploading to Cloudinary).
+  - Max size `15 MB` by default via `CL_RESUME_MAX_SIZE` (env var in MB, documented in `.env.example`). Oversized uploads return `413` with `{ "success": false, "message": "File size exceeds the maximum allowed limit of 15 MB" }` (via `req.uploadFieldMaxMb`).
+- **Behavior**: Stores PDF via existing Cloudinary pipeline (`portfolio/site_config/resume`, `resource_type: "auto"`, sequential `resume_date_<n>` public ID), upserts the `ResumeAsset` singleton, and best-effort syncs `SiteConfig.resumeUrl` / `resumePublicId` if a `SiteConfig` document already exists. Rolls back Cloudinary upload on failure.
+- **Response (`200 OK`)**:
+  ```json
+  {
+    "success": true,
+    "message": "Resume PDF uploaded successfully",
+    "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1.pdf",
+    "fileName": "my-cv.pdf",
+    "updatedAt": "2026-12-22T12:00:00.000Z",
+    "data": {
+      "url": "https://res.cloudinary.com/demo/image/upload/portfolio/site_config/resume/resume_date_1.pdf",
+      "fileName": "my-cv.pdf",
+      "updatedAt": "2026-12-22T12:00:00.000Z"
+    }
+  }
+  ```
+
+#### `DELETE /api/v1/admin/resume`
+- **Access**: Admin
+- **Behavior**: Best-effort deletes the stored `resumePublicId` from Cloudinary, then upserts `ResumeAsset` with `{ resumeUrl: null, resumePublicId: null, fileName: "resume.pdf" }` so `GET /api/v1/connect` returns `url: null`.
+- **Response (`200 OK`)**:
+  ```json
+  {
+    "success": true,
+    "message": "Resume PDF removed successfully",
+    "url": null,
+    "fileName": "resume.pdf",
+    "updatedAt": null,
+    "data": { "url": null, "fileName": "resume.pdf", "updatedAt": null }
+  }
+  ```
+
+#### `GET /api/v1/admin/messages`
+- **Access**: Admin
+- **Response (`200 OK`)**: `{ "success": true, "count": <n>, "unreadCount": <u_n>, "data": ContactMessage[] }` sorted by `{ createdAt: -1 }` (newest first).
+
+#### `PATCH /api/v1/admin/messages/:id`
+- **Access**: Admin
+- **Behavior**: If `req.body.read` is provided, validates boolean (`true`/`false`/`"true"`/`"false"`, else `400`) and updates it; if `read` is omitted, toggles the stored boolean. Invalid ObjectId returns `400`; missing ID returns `404`.
+- **Response (`200 OK`)**: `{ "success": true, "data": ContactMessage }`.
+
+#### `DELETE /api/v1/admin/messages/:id`
+- **Access**: Admin
+- **Behavior**: Deletes message by ObjectId (`400` invalid ID, `404` not found).
+- **Response (`200 OK`)**: `{ "success": true, "data": ContactMessage }`.
+
+---
+
 ## 5. Authentication
 
 All admin endpoints (mutations and log queries) are protected by a shared static secret:
@@ -1159,17 +1305,19 @@ x-admin-token: <ADMIN_SECRET>
 - If `ADMIN_SECRET` is not set on the server, protected routes return `500 Internal Server Error`.
 - Requests missing or supplying an invalid secret return `401 Unauthorized` with `{ "success": false, "message": "Unauthorized: Invalid or missing admin credentials" }`.
 - The `GET /api/v1/projects/:slug` endpoint is accessible publicly, but will dynamically check for admin credentials. If valid credentials are supplied, it allows viewing `invisible` draft projects.
+- **Rate Limiting**: `strictLimiter` (`60 req / min / IP`) applies to `/api/v1/admin*` and write methods (`POST`, `PUT`, `PATCH`, `DELETE`). `POST /api/v1/contact` additionally enforces `contactLimiter` (`5 req / 15 min / IP`).
 - **Frontend Security**: Never bundle `ADMIN_SECRET` in client-facing viewer code or public environment variables. Only the administrative dashboard may supply this token.
 
 ---
 
 ## 6. Media Uploads & Cloudinary Directory Structure
 
-All media uploads are buffered in memory (`CL_MAX_SIZE` default `10` MB for non-video files/PDFs; `CL_VIDEO_MAX_SIZE` default `100` MB for `videoDemo`) via Multer, validated for MIME types/extensions, and uploaded to Cloudinary:
+All media uploads are buffered in memory (`CL_MAX_SIZE` default `10` MB for non-video files/general uploads; `CL_VIDEO_MAX_SIZE` default `100` MB for `videoDemo`; `CL_RESUME_MAX_SIZE` default `15` MB for `POST /api/v1/admin/resume`) via Multer, validated for MIME types/extensions, and uploaded to Cloudinary:
 
 - **Allowed Images**: `image/jpeg`, `image/jpg`, `image/png`, `image/webp`, `image/gif`. (SVG uploads are rejected to prevent stored XSS.)
 - **Allowed Videos**: `video/mp4`, `video/webm`, `video/quicktime`, `video/x-matroska`.
-- **Allowed 3D Models**: Extension `.glb` or `.gltf`, MIME `model/gltf-binary`, `model/gltf+json`, `application/octet-stream`.
+- **Allowed 3D Models**: Extension `.glb` or `.gltf`, MIME `model/gltf-binary`, `model/gltf+json`, `application/octet-stream` (restricted to `threeDModel` with `.glb`/`.gltf`).
+- **Allowed Resume PDF (`/api/v1/admin/resume`)**: PDF only (`application/pdf` or `.pdf` extension) plus `%PDF-` magic-byte header verification.
 
 ### Cloudinary Folder Mapping
 
@@ -1188,6 +1336,7 @@ All media uploads are buffered in memory (`CL_MAX_SIZE` default `10` MB for non-
 | | `certificateUrls` | `portfolio/experiences/<tag>/<orgSlug>/certificates` | `experience_certificate_<n>` |
 | **People** | `profilePicUrl` | `portfolio/people/<derivedName>` | `<derivedName>` |
 | **Site Config** | `pfp`, `pfpUrl`, `image` | `portfolio/site_config` | `pfp_<timestamp>` |
+| **Resume Asset** | `resume`, `resumeFile`, `resumePdf`, `pdf`, `file` | `portfolio/site_config/resume` | `resume_date_<n>` |
 
 - **Sequential Naming**: Assets using `<base>_<n>` query existing files via the Cloudinary Search API and pick `<base>_<max+1>` (cached per request). If the Search API is unavailable, it falls back to timestamp-based naming (`<base>_<timestamp>`).
 
@@ -1426,6 +1575,51 @@ export interface IPerson {
 }
 ```
 
+### 7.9 Social Link (`SocialLink`)
+Barreled as `SocialLink` and `type ISiteSocialLink` in `src/models/index.ts` (to avoid colliding with `Project.ts`'s `ISocialLink`). Indexes: `{ visible: 1, order: 1 }`, `{ order: 1, createdAt: 1 }`.
+```ts
+export interface ISiteSocialLink {
+  id: string;
+  _id: string;
+  label: string;      // required, trimmed, max 80 chars
+  url: string;        // required, trimmed, max 500 chars; validated http:/https:/mailto:
+  platform: string;   // required, trimmed, max 50 chars
+  icon?: string;      // trimmed, max 50 chars (defaults to platform on POST)
+  order: number;      // integer, default 0
+  visible: boolean;   // default true
+  createdAt: Date;
+  updatedAt: Date;
+}
+```
+
+### 7.10 Resume Asset (`ResumeAsset`)
+Singleton document keyed by `singletonKey: "default"`.
+```ts
+export interface IResumeAsset {
+  _id: string;
+  singletonKey: "default";
+  resumeUrl: string | null;
+  resumePublicId?: string | null;
+  fileName: string;   // default "resume.pdf", max 200 chars
+  createdAt: Date;
+  updatedAt: Date;
+}
+```
+
+### 7.11 Contact Message (`ContactMessage`)
+Indexes: `{ createdAt: -1 }`, `{ read: 1, createdAt: -1 }`.
+```ts
+export interface IContactMessage {
+  id: string;
+  _id: string;
+  name: string;       // required, trimmed, max 120 chars
+  email: string;      // required, trimmed, lowercased, validated, max 180 chars
+  message: string;    // required, trimmed, max 4000 chars
+  read: boolean;      // default false
+  createdAt: Date;
+}
+```
+
 ---
 
 ## 8. Errors & HTTP Status Codes
@@ -1439,7 +1633,8 @@ export interface IPerson {
 | `403 Forbidden` | Origin Forbidden | Request origin not allowed by CORS policy. |
 | `404 Not Found` | Not Found | Route does not exist; resource ID does not exist; project slug not found; unauthenticated attempt to read an `invisible` project. |
 | `409 Conflict` | Duplicate Key | Duplicate project slug; duplicate skill name; duplicate cert title; duplicate achievement title; duplicate experience organization; attempting to `POST /api/v1/config` when config already exists. |
-| `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes for non-video files) or `CL_VIDEO_MAX_SIZE` MB (default `100` MB / `104857600` bytes for `videoDemo`) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
+| `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes for non-video files), `CL_RESUME_MAX_SIZE` MB (default `15` MB / `15728640` bytes for `/api/v1/admin/resume`), or `CL_VIDEO_MAX_SIZE` MB (default `100` MB / `104857600` bytes for `videoDemo`) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
+| `429 Too Many Requests` | Rate Limited | Exceeding `apiLimiter` (`120 req/min/IP`), `strictLimiter` (`60 req/min/IP` on `/api/v1/admin*` and `POST`/`PUT`/`PATCH`/`DELETE`), or `contactLimiter` (`5 req/15 min/IP` on `POST /api/v1/contact`). |
 | `500 Server Error` | Server Fault | Unconfigured `ADMIN_SECRET`; database connection failure; unhandled controller crash. |
 
 ---
@@ -1462,6 +1657,9 @@ export interface IPerson {
    - Call `GET /api/v1/skills` to populate the skills section or filter tags.
 5. **Timeline / Experience**:
    - Call `GET /api/v1/experiences` to render career progression. Group roles by organization and sort nested `positions` by `startDate` descending.
+6. **Get in Touch / Footer**:
+   - Call `GET /api/v1/connect` to populate visible footer social links (already ordered ascending) and the downloadable resume link (`resume.url`, `resume.fileName`, `resume.updatedAt`).
+   - Submit contact forms to `POST /api/v1/contact` with `{ name, email, message }` (and optionally an empty hidden `honeypot` or `website` input). Handle `429` rate-limit responses gracefully.
 
 ### 9.2 Admin Dashboard
 

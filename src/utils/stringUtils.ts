@@ -85,6 +85,50 @@ export const normalizeHttpUrl = (urlString: unknown): string | null => {
   return isValidHttpUrl(urlString) ? (urlString as string).trim() : null;
 };
 
+/**
+ * Validates an email address without nested-quantifier regexes (ReDoS-safe).
+ * Enforces max length 180 chars and rejects whitespace/control characters.
+ */
+export const isValidEmail = (email: unknown): boolean => {
+  if (typeof email !== "string") return false;
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 180) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+
+  const atIndex = trimmed.indexOf("@");
+  if (atIndex <= 0 || atIndex !== trimmed.lastIndexOf("@")) return false;
+
+  const local = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1);
+  if (!local || !domain || local.length > 64 || domain.length > 255) return false;
+  if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return false;
+  if (domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) return false;
+
+  const dotIndex = domain.lastIndexOf(".");
+  if (dotIndex <= 0 || domain.length - dotIndex - 1 < 2) return false;
+  return true;
+};
+
+/**
+ * Validates a social link URL: allows http:, https:, or mailto: with a valid email address.
+ * Rejects javascript:, data:, vbscript:, file:, ftp:, relative paths, and control chars.
+ */
+export const isValidSocialUrl = (urlString: unknown): boolean => {
+  if (typeof urlString !== "string") return false;
+  const trimmed = urlString.trim();
+  if (!trimmed) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+
+  if (/^mailto:/i.test(trimmed)) {
+    const remainder = trimmed.slice(7);
+    const qIndex = remainder.indexOf("?");
+    const address = qIndex === -1 ? remainder : remainder.slice(0, qIndex);
+    return isValidEmail(address);
+  }
+
+  return isValidHttpUrl(trimmed);
+};
+
 export { parseBooleanField } from "./booleanUtils";
 
 

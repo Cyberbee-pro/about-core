@@ -12,6 +12,7 @@ declare global {
       uploadedMediaAssets?: UploadedMediaAsset[];
       galleryUploadedFiles?: Array<{ url: string }>;
       uploadTransportMaxMb?: number;
+      uploadFieldMaxMb?: number;
     }
   }
 }

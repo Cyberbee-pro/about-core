@@ -1,3 +1,4 @@
+import path from "path";
 import { Request, Response, NextFunction } from "express";
 import multer, { FileFilterCallback } from "multer";
 import { Readable } from "stream";
@@ -75,6 +76,7 @@ const fileFilter = (
 
 export const DEFAULT_MAX_FILE_SIZE_MB = 10;
 export const DEFAULT_MAX_VIDEO_SIZE_MB = 100;
+export const DEFAULT_MAX_RESUME_SIZE_MB = 15;
 
 function parseEnvMaxSizeMb(
   envVarName: string,
@@ -101,6 +103,9 @@ export const getMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
 
 export const getVideoMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
   parseEnvMaxSizeMb("CL_VIDEO_MAX_SIZE", DEFAULT_MAX_VIDEO_SIZE_MB);
+
+export const getResumeMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
+  parseEnvMaxSizeMb("CL_RESUME_MAX_SIZE", DEFAULT_MAX_RESUME_SIZE_MB);
 
 export const upload = multer({
   storage,
@@ -208,6 +213,56 @@ export const siteConfigUploadFields = dynamicFields([
   { name: "resumePdf", maxCount: 1 },
   { name: "pdf", maxCount: 1 },
 ]);
+
+const pdfOnlyFileFilter = (
+  _req: Request,
+  file: Express.Multer.File,
+  cb: FileFilterCallback
+): void => {
+  const isPdf =
+    file.mimetype === "application/pdf" || /\.pdf$/i.test(file.originalname);
+  if (isPdf) {
+    cb(null, true);
+  } else {
+    const err = new Error(
+      `Unsupported file type: ${file.mimetype} (${file.originalname}). Only PDF files are allowed.`
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    cb(err);
+  }
+};
+
+const RESUME_ONLY_FIELDS: readonly multer.Field[] = [
+  { name: "resume", maxCount: 1 },
+  { name: "resumeFile", maxCount: 1 },
+  { name: "resumePdf", maxCount: 1 },
+  { name: "pdf", maxCount: 1 },
+  { name: "file", maxCount: 1 },
+];
+
+export const resumeUploadFields = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  const resumeLimit = getResumeMaxFileSizeLimit();
+  req.uploadTransportMaxMb = resumeLimit.maxMb;
+  req.uploadFieldMaxMb = resumeLimit.maxMb;
+
+  const instance = multer({
+    storage,
+    fileFilter: pdfOnlyFileFilter,
+    limits: { fileSize: resumeLimit.maxBytes },
+  });
+
+  instance.fields(RESUME_ONLY_FIELDS)(req, res, (err?: unknown) => {
+    if (err) {
+      next(err);
+      return;
+    }
+    next();
+  });
+};
 
 
 // ---------------------------------------------------------------------------
@@ -481,7 +536,8 @@ export const hasUploadedResumeFile = (req: Request): boolean => {
       ((Array.isArray(files.resume) && files.resume.length > 0) ||
         (Array.isArray(files.resumeFile) && files.resumeFile.length > 0) ||
         (Array.isArray(files.resumePdf) && files.resumePdf.length > 0) ||
-        (Array.isArray(files.pdf) && files.pdf.length > 0))
+        (Array.isArray(files.pdf) && files.pdf.length > 0) ||
+        (Array.isArray(files.file) && files.file.length > 0))
   );
 };
 
@@ -1253,6 +1309,62 @@ export const processSiteConfigUploads = async (
     next();
   } catch (error) {
     await cleanupUploadedVersionMedia(req);
+    await cleanupUploadedResume(req);
+    next(error);
+  }
+};
+
+export const processResumeUpload = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    if (!req.files) {
+      return next();
+    }
+
+    const files = req.files as MulterFilesMap;
+    const resumeFile =
+      (files.resume && files.resume[0]) ||
+      (files.resumeFile && files.resumeFile[0]) ||
+      (files.resumePdf && files.resumePdf[0]) ||
+      (files.pdf && files.pdf[0]) ||
+      (files.file && files.file[0]);
+
+    if (!resumeFile) {
+      return next();
+    }
+
+    if (!isPdfBuffer(resumeFile.buffer)) {
+      const err = new Error(
+        "Invalid file content: only PDF files are allowed for resume upload"
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      return next(err);
+    }
+
+    const cache: FolderCache = new Map();
+    const folder = "portfolio/site_config/resume";
+    const publicId = await getNextResumePublicId(cache, folder);
+    const result = await uploadBufferToCloudinary(resumeFile.buffer, {
+      folder,
+      resource_type: "auto",
+      public_id: publicId,
+    });
+
+    const rawBaseName = path.basename(resumeFile.originalname || "resume.pdf")
+      .replace(/[^\w.\- ]+/g, "_")
+      .trim();
+    const sanitizedName = sanitizeResumeFilename(rawBaseName) || "resume.pdf";
+
+    req.body.resumeUrl = sanitizeResumeUrl(result.secure_url);
+    req.body.resumePublicId = sanitizeResumePublicId(result.public_id);
+    req.body.resumeFileName = sanitizedName;
+
+    attachRollbackOnFailure(req, res);
+    next();
+  } catch (error) {
     await cleanupUploadedResume(req);
     next(error);
   }
