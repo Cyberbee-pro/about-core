@@ -1,3 +1,4 @@
+import path from "path";
 import { Request, Response, NextFunction } from "express";
 import multer, { FileFilterCallback } from "multer";
 import { Readable } from "stream";
@@ -75,6 +76,7 @@ const fileFilter = (
 
 export const DEFAULT_MAX_FILE_SIZE_MB = 10;
 export const DEFAULT_MAX_VIDEO_SIZE_MB = 100;
+export const DEFAULT_MAX_RESUME_SIZE_MB = 15;
 
 function parseEnvMaxSizeMb(
   envVarName: string,
@@ -101,6 +103,9 @@ export const getMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
 
 export const getVideoMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
   parseEnvMaxSizeMb("CL_VIDEO_MAX_SIZE", DEFAULT_MAX_VIDEO_SIZE_MB);
+
+export const getResumeMaxFileSizeLimit = (): { maxMb: number; maxBytes: number } =>
+  parseEnvMaxSizeMb("CL_RESUME_MAX_SIZE", DEFAULT_MAX_RESUME_SIZE_MB);
 
 export const upload = multer({
   storage,
@@ -208,6 +213,56 @@ export const siteConfigUploadFields = dynamicFields([
   { name: "resumePdf", maxCount: 1 },
   { name: "pdf", maxCount: 1 },
 ]);
+
+const pdfOnlyFileFilter = (
+  _req: Request,
+  file: Express.Multer.File,
+  cb: FileFilterCallback
+): void => {
+  const isPdf =
+    file.mimetype === "application/pdf" || /\.pdf$/i.test(file.originalname);
+  if (isPdf) {
+    cb(null, true);
+  } else {
+    const err = new Error(
+      `Unsupported file type: ${file.mimetype} (${file.originalname}). Only PDF files are allowed.`
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    cb(err);
+  }
+};
+
+const RESUME_ONLY_FIELDS: readonly multer.Field[] = [
+  { name: "resume", maxCount: 1 },
+  { name: "resumeFile", maxCount: 1 },
+  { name: "resumePdf", maxCount: 1 },
+  { name: "pdf", maxCount: 1 },
+  { name: "file", maxCount: 1 },
+];
+
+export const resumeUploadFields = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  const resumeLimit = getResumeMaxFileSizeLimit();
+  req.uploadTransportMaxMb = resumeLimit.maxMb;
+  req.uploadFieldMaxMb = resumeLimit.maxMb;
+
+  const instance = multer({
+    storage,
+    fileFilter: pdfOnlyFileFilter,
+    limits: { fileSize: resumeLimit.maxBytes },
+  });
+
+  instance.fields(RESUME_ONLY_FIELDS)(req, res, (err?: unknown) => {
+    if (err) {
+      next(err);
+      return;
+    }
+    next();
+  });
+};
 
 
 // ---------------------------------------------------------------------------
@@ -481,19 +536,22 @@ export const hasUploadedResumeFile = (req: Request): boolean => {
       ((Array.isArray(files.resume) && files.resume.length > 0) ||
         (Array.isArray(files.resumeFile) && files.resumeFile.length > 0) ||
         (Array.isArray(files.resumePdf) && files.resumePdf.length > 0) ||
-        (Array.isArray(files.pdf) && files.pdf.length > 0))
+        (Array.isArray(files.pdf) && files.pdf.length > 0) ||
+        (Array.isArray(files.file) && files.file.length > 0))
   );
 };
 
 export const cleanupUploadedResume = async (req: Request): Promise<void> => {
   try {
     if (
-      hasUploadedResumeFile(req) &&
-      typeof req.body.resumePublicId === "string" &&
-      req.body.resumePublicId.trim()
+      typeof req.uploadedResumePublicId === "string" &&
+      req.uploadedResumePublicId.trim()
     ) {
-      const publicId = sanitizeResumePublicId(req.body.resumePublicId.trim());
-      req.body.resumePublicId = "";
+      const publicId = sanitizeResumePublicId(req.uploadedResumePublicId.trim());
+      req.uploadedResumePublicId = undefined;
+      if (req.body && typeof req.body === "object") {
+        req.body.resumePublicId = "";
+      }
       await cloudinary.uploader.destroy(publicId);
     }
   } catch {
@@ -1179,6 +1237,39 @@ export const isPdfBuffer = (buffer: Buffer): boolean => {
   return headerSlice.indexOf("%PDF-") !== -1;
 };
 
+const MAX_RESUME_ID_RETRIES = 3;
+
+const isCloudinaryDuplicateError = (err: unknown): boolean => {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { http_code?: number; statusCode?: number; message?: string };
+  if (e.http_code === 409 || e.statusCode === 409) return true;
+  return typeof e.message === "string" && /already exists|duplicate/i.test(e.message);
+};
+
+const uploadResumeBufferWithUniqueId = async (
+  buffer: Buffer,
+  folder: string
+): Promise<UploadApiResponse> => {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < MAX_RESUME_ID_RETRIES; attempt++) {
+    const publicId = getUniquePublicId("resume_date");
+    try {
+      return await uploadBufferToCloudinary(buffer, {
+        folder,
+        resource_type: "auto",
+        overwrite: false,
+        public_id: publicId,
+      });
+    } catch (error) {
+      lastError = error;
+      if (!isCloudinaryDuplicateError(error) || attempt === MAX_RESUME_ID_RETRIES - 1) {
+        throw error;
+      }
+    }
+  }
+  throw lastError;
+};
+
 export const processSiteConfigUploads = async (
   req: Request,
   res: Response,
@@ -1190,7 +1281,6 @@ export const processSiteConfigUploads = async (
     }
 
     const files = req.files as MulterFilesMap;
-    const cache: FolderCache = new Map();
 
     // 1. Process Profile Picture upload
     const pfpFile =
@@ -1226,6 +1316,12 @@ export const processSiteConfigUploads = async (
       (files.pdf && files.pdf[0]);
 
     if (resumeFile) {
+      // Never allow client-supplied resumePublicId to reach cleanupUploadedResume
+      if (req.body && typeof req.body === "object") {
+        delete req.body.resumePublicId;
+      }
+      req.uploadedResumePublicId = undefined;
+
       if (!isPdfBuffer(resumeFile.buffer)) {
         await cleanupUploadedVersionMedia(req);
         const err = new Error(
@@ -1236,14 +1332,18 @@ export const processSiteConfigUploads = async (
       }
 
       const folder = "portfolio/site_config/resume";
-      const publicId = await getNextResumePublicId(cache, folder);
-      const result = await uploadBufferToCloudinary(resumeFile.buffer, {
-        folder,
-        resource_type: "auto",
-        public_id: publicId,
-      });
-      req.body.resumeUrl = result.secure_url;
-      req.body.resumePublicId = sanitizeResumePublicId(result.public_id);
+      const result = await uploadResumeBufferWithUniqueId(resumeFile.buffer, folder);
+      const rawBaseName = path
+        .basename(resumeFile.originalname || "resume.pdf")
+        .replace(/[^\w.\- ]+/g, "_")
+        .trim();
+      const sanitizedName = sanitizeResumeFilename(rawBaseName) || "resume.pdf";
+      const cleanPublicId = sanitizeResumePublicId(result.public_id);
+
+      req.uploadedResumePublicId = cleanPublicId;
+      req.body.resumeUrl = sanitizeResumeUrl(result.secure_url);
+      req.body.resumePublicId = cleanPublicId;
+      req.body.resumeFileName = sanitizedName;
     }
 
     if (pfpFile || resumeFile) {
@@ -1253,6 +1353,66 @@ export const processSiteConfigUploads = async (
     next();
   } catch (error) {
     await cleanupUploadedVersionMedia(req);
+    await cleanupUploadedResume(req);
+    next(error);
+  }
+};
+
+export const processResumeUpload = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    if (!req.files) {
+      return next();
+    }
+
+    const files = req.files as MulterFilesMap;
+    const resumeFile =
+      (files.resume && files.resume[0]) ||
+      (files.resumeFile && files.resumeFile[0]) ||
+      (files.resumePdf && files.resumePdf[0]) ||
+      (files.pdf && files.pdf[0]) ||
+      (files.file && files.file[0]);
+
+    if (!resumeFile) {
+      return next();
+    }
+
+    // Never allow client-supplied resumePublicId (or spoofed URL/filename) to survive or trigger cleanup
+    if (req.body && typeof req.body === "object") {
+      delete req.body.resumePublicId;
+      delete req.body.resumeUrl;
+      delete req.body.resumeFileName;
+    }
+    req.uploadedResumePublicId = undefined;
+
+    if (!isPdfBuffer(resumeFile.buffer)) {
+      const err = new Error(
+        "Invalid file content: only PDF files are allowed for resume upload"
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      return next(err);
+    }
+
+    const folder = "portfolio/site_config/resume";
+    const result = await uploadResumeBufferWithUniqueId(resumeFile.buffer, folder);
+
+    const rawBaseName = path.basename(resumeFile.originalname || "resume.pdf")
+      .replace(/[^\w.\- ]+/g, "_")
+      .trim();
+    const sanitizedName = sanitizeResumeFilename(rawBaseName) || "resume.pdf";
+    const cleanPublicId = sanitizeResumePublicId(result.public_id);
+
+    req.uploadedResumePublicId = cleanPublicId;
+    req.body.resumeUrl = sanitizeResumeUrl(result.secure_url);
+    req.body.resumePublicId = cleanPublicId;
+    req.body.resumeFileName = sanitizedName;
+
+    attachRollbackOnFailure(req, res);
+    next();
+  } catch (error) {
     await cleanupUploadedResume(req);
     next(error);
   }

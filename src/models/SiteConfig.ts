@@ -12,8 +12,10 @@ export interface ISiteConfig extends Document {
   pfpPublicId?: string;
   pfpHistory?: IPfpItem[];
   jobTitles: string[];
-  resumeUrl: string;
-  resumePublicId?: string;
+  resumeUrl: string | null;
+  resumePublicId?: string | null;
+  resumeFileName: string;
+  resumeUpdatedAt?: Date | null;
   statusMessage: string;
   bioSummary: string;
   createdAt?: Date;
@@ -46,8 +48,15 @@ const SiteConfigSchema = new Schema<ISiteConfig>(
         message: "jobTitles must have at least one entry",
       },
     },
-    resumeUrl: { type: String, required: true },
-    resumePublicId: { type: String },
+    resumeUrl: { type: String, default: null },
+    resumePublicId: { type: String, default: null },
+    resumeFileName: {
+      type: String,
+      default: "resume.pdf",
+      trim: true,
+      maxlength: 200,
+    },
+    resumeUpdatedAt: { type: Date, default: null },
     statusMessage: { type: String, required: true },
 
     bioSummary: { type: String, required: true },

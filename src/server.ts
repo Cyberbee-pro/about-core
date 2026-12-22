@@ -10,6 +10,7 @@ import { migrateSiteConfigResumeUrl } from "./models/SiteConfig";
 import { dbLoggerMiddleware } from "./middlewares/dbLoggerMiddleware";
 import { notFoundMiddleware, errorMiddleware } from "./middlewares/errorMiddleware";
 import { getHealth } from "./controllers/configController";
+import { getConnectData, submitContactMessage } from "./controllers/connectController";
 import projectRoutes from "./routes/projectRoutes";
 import skillRoutes from "./routes/skillRoutes";
 import personRoutes from "./routes/personRoutes";
@@ -19,10 +20,32 @@ import experienceRoutes from "./routes/experienceRoutes";
 import configRoutes from "./routes/configRoutes";
 import logRoutes from "./routes/logRoutes";
 import adminProjectRoutes from "./routes/adminProjectRoutes";
+import adminSocialRoutes from "./routes/adminSocialRoutes";
+import adminResumeRoutes from "./routes/adminResumeRoutes";
+import adminMessageRoutes from "./routes/adminMessageRoutes";
 
 const app: Application = express();
 app.disable("x-powered-by");
-app.set("trust proxy", 1);
+const parseTrustProxy = (): boolean | number | string | string[] => {
+  const raw = process.env.TRUST_PROXY;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const trimmed = raw.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower === "false" || lower === "0") return false;
+    if (lower === "true") return true;
+    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    if (trimmed.includes(",")) {
+      return trimmed
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+    }
+    return trimmed;
+  }
+  return process.env.VERCEL === "1" ? 1 : false;
+};
+
+app.set("trust proxy", parseTrustProxy());
 
 const shouldSkipRateLimit = (): boolean =>
   process.env.NODE_ENV === "test" && process.env.ENABLE_RATE_LIMIT_IN_TEST !== "true";
@@ -50,12 +73,27 @@ const strictLimiter = rateLimit({
     }
     const isAdminPath = req.originalUrl.startsWith("/api/v1/admin");
     const isWriteMethod =
-      req.method === "POST" || req.method === "PUT" || req.method === "DELETE";
+      req.method === "POST" ||
+      req.method === "PUT" ||
+      req.method === "PATCH" ||
+      req.method === "DELETE";
     return !isAdminPath && !isWriteMethod;
   },
   message: {
     success: false,
     message: "Too many requests, please try again later.",
+  },
+});
+
+const contactLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: shouldSkipRateLimit,
+  message: {
+    success: false,
+    message: "Too many contact submissions, please try again later.",
   },
 });
 
@@ -161,7 +199,7 @@ app.use(
         return callback(null, {
           origin: cleanOrigin,
           credentials: true,
-          methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+          methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
           allowedHeaders: ["Content-Type", "Authorization", "x-admin-token"],
         });
       }
@@ -174,7 +212,7 @@ app.use(
       return callback(null, {
         origin: "*",
         credentials: false,
-        methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allowedHeaders: ["Content-Type", "Authorization", "x-admin-token"],
       });
     }
@@ -183,7 +221,7 @@ app.use(
       return callback(null, {
         origin: cleanOrigin,
         credentials: true,
-        methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allowedHeaders: ["Content-Type", "Authorization", "x-admin-token"],
       });
     }
@@ -225,8 +263,13 @@ app.use("/api/v1/certificates", certificateRoutes);
 app.use("/api/v1/achievements", achievementRoutes);
 app.use("/api/v1/experiences", experienceRoutes);
 app.use("/api/v1/config", configRoutes);
+app.get("/api/v1/connect", getConnectData);
+app.post("/api/v1/contact", contactLimiter, submitContactMessage);
 app.use("/api/v1/admin/logs", logRoutes);
 app.use("/api/v1/admin/projects", adminProjectRoutes);
+app.use("/api/v1/admin/socials", adminSocialRoutes);
+app.use("/api/v1/admin/resume", adminResumeRoutes);
+app.use("/api/v1/admin/messages", adminMessageRoutes);
 
 // Catch 404 & Centralized Error Handler
 app.use(notFoundMiddleware);

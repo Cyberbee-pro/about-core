@@ -129,7 +129,7 @@ describe("CORS Configuration Tests", () => {
 
         expect(res.status).toBe(204);
         expect(res.headers["access-control-allow-origin"]).toBe("https://app.example.com");
-        expect(res.headers["access-control-allow-methods"]).toBe("GET,POST,PUT,DELETE,OPTIONS");
+        expect(res.headers["access-control-allow-methods"]).toBe("GET,POST,PUT,PATCH,DELETE,OPTIONS");
         expect(res.headers["access-control-allow-headers"]).toContain("Content-Type");
         expect(res.headers["access-control-allow-headers"]).toContain("Authorization");
         expect(res.headers["access-control-allow-headers"]).toContain("x-admin-token");

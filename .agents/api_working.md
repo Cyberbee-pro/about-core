@@ -19,6 +19,7 @@ This document provides a comprehensive technical reference for how every API end
    - [4.7 Site Configuration API (`/api/v1/config`)](#47-site-configuration-api-apiv1config)
    - [4.8 Admin Logs API (`/api/v1/admin/logs`)](#48-admin-logs-api-apiv1adminlogs)
    - [4.9 People API (`/api/v1/people`)](#49-people-api-apiv1people)
+   - [4.10 Get in Touch / Footer APIs (`/api/v1/connect`, `/api/v1/contact`, `/api/v1/admin/*`)](#410-get-in-touch--footer-apis-apiv1connect-apiv1contact-apiv1admin)
 5. [Cloudinary & Database Consistency Safeguards](#5-cloudinary--database-consistency-safeguards)
 6. [Summary Matrix](#6-summary-matrix)
 
@@ -45,12 +46,15 @@ This document provides a comprehensive technical reference for how every API end
   - No hardcoded defaults exist. If `CLIENT_ORIGIN` is unset:
     - In `NODE_ENV=production`: fails closed. Requests with an `Origin` header receive `403 Forbidden` (`"Not allowed by CORS"`), and a single startup warning is logged. Requests without an `Origin` header are unaffected.
     - In `development`/`test`: origins whose parsed hostname is `localhost`, `127.0.0.1`, or `[::1]` on any port are permitted with credentials. External origins receive `403 Forbidden`.
+  - **Allowed Methods & Rate Limiting:** CORS allows `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. `apiLimiter` (`120 req/min/IP`), `strictLimiter` (`60 req/min/IP` for `/api/v1/admin*` and `POST`/`PUT`/`PATCH`/`DELETE`), and `contactLimiter` (`5 req/15 min/IP` for `POST /api/v1/contact`) protect `/api` routes before `dbLoggerMiddleware`.
+  - **Proxy Trust (`TRUST_PROXY`):** `app.set("trust proxy", parseTrustProxy())` reads `TRUST_PROXY` (`"false"`/`"0"` → `false`, `"true"` → `true`, non-negative integer → hop count, else string or comma-separated list), defaulting to `1` when `VERCEL=1` and `false` otherwise. Live reverse-proxy ingress hops must be verified in the deployment environment.
+  - **Upload Size Env Vars (`.env.example`):** `CL_MAX_SIZE=10` (general/non-video MB), `CL_VIDEO_MAX_SIZE=100` (`videoDemo` MB), and `CL_RESUME_MAX_SIZE=15` (`POST /api/v1/admin/resume` PDF MB).
 
 ---
 
 ## 2. Data Models & Schema Architecture
 
-The database contains **8 core collections**:
+The database contains **10 core collections**:
 
 ```
                        +-------------------+
@@ -96,8 +100,10 @@ The database contains **8 core collections**:
 | `certificates` | `src/models/Certificate.ts` | `timestamps: true`<br>Case-insensitive title uniqueness enforced in controller | Self-contained |
 | `achievements` | `src/models/Achievement.ts` | `timestamps: true`<br>Case-insensitive title uniqueness enforced in controller | Self-contained |
 | `experiences` | `src/models/Experience.ts` | `tag` enum (`focus`, `extracurricular`)<br>`type` enum (`internship`, `contract`, `freelance`, `full_time`, `part_time`, `club`, `volunteering`)<br>`timestamps: true` | `skills`: `Types.ObjectId[]` referencing `Skill`<br>`positions`: subdocuments |
-| `siteconfigs` | `src/models/SiteConfig.ts` | Singleton document model<br>`timestamps: true` | `pfpHistory`: subdocuments array (`IPfpItem[]`) |
+| `siteconfigs` | `src/models/SiteConfig.ts` | Singleton document model<br>`resumeUrl` (`string \| null`, default `null`)<br>`resumePublicId` (`string \| null`, default `null`)<br>`resumeFileName` (default `"resume.pdf"`, max 200)<br>`resumeUpdatedAt` (`Date \| null`, default `null`)<br>`timestamps: true` | `pfpHistory`: subdocuments array (`IPfpItem[]`); single source of truth for resume metadata |
 | `logentries` | `src/models/LogEntry.ts` | `timestamp` (Indexed, Descending)<br>`level` enum (`INFO`, `WARN`, `ERROR`)<br>`timestamps: false` | Self-contained (writes raw request metadata and stack traces) |
+| `sociallinks` | `src/models/SocialLink.ts` | `label` (max 80, trimmed)<br>`url` (max 500, `isValidSocialUrl`: `http:`/`https:`/`mailto:`)<br>`platform`/`icon` (max 50)<br>`order` (integer, default `0`)<br>`visible` (default `true`)<br>Indexes: `{ visible: 1, order: 1 }`, `{ order: 1, createdAt: 1 }`<br>`timestamps: true` | Barreled as `SocialLink` and `type ISiteSocialLink` in `src/models/index.ts`; `toJSON` adds `id` (lean queries map `id` explicitly) |
+| `contactmessages` | `src/models/ContactMessage.ts` | `name` (trimmed, max 120)<br>`email` (trimmed, lowercased, `isValidEmail`, max 180)<br>`message` (trimmed, max 4000)<br>`read` (default `false`)<br>Indexes: `{ createdAt: -1 }`, `{ read: 1, createdAt: -1 }`<br>`timestamps: { createdAt: true, updatedAt: false }` | Self-contained; `toJSON` adds `id` |
 
 ### 2.2 Global URL Validation Rules
 
@@ -113,6 +119,7 @@ Every URL string field written to the database (on create or update, when provid
   - `Experience`: `iconUrl`, `positions[].mediaUrls`, `positions[].certificateUrls` (create, update, & `addExperiencePosition`)
   - `SiteConfig`: `pfpUrl`, `resumeUrl` (create & update)
   - `Gallery`: `galleryImage` URL strings on `PUT /gallery/:imageId`, and item URLs on `POST /gallery`
+  - `SocialLink`: `url` validated via `isValidSocialUrl` (`http:`, `https:`, or `mailto:` with valid email address)
 - **Clearing Semantics:** An empty string (`""`) continues to clear optional fields without triggering URL validation.
 - **Upload Safety & Consistency:** Uploaded multipart files via Cloudinary middleware receive trusted `https://res.cloudinary.com/...` delivery URLs. If a multipart request includes an invalid URL field alongside uploaded files, all newly uploaded assets from that request are rolled back before returning `400 Bad Request`.
 
@@ -690,9 +697,9 @@ The `SiteConfig` model manages global metadata as a **singleton document** in th
 
 #### `GET /api/v1/config`
 - **Scope:** Public
-- **Target Model:** `SiteConfig`
-- **DB Operation:** `SiteConfig.findOne()`
-- **Fallback Logic:** If `resumeUrl` is missing on legacy records, copies `resumeDriveUrl` in memory before sending response.
+- **Target Models:** `SiteConfig`, `SocialLink`
+- **DB Operation:** Shared `loadPublicConnectAndConfig()` helper running `Promise.all([SiteConfig.findOne().lean(), SocialLink.find({ visible: true }).sort({ order: 1, createdAt: 1 }).lean()])` (maps `id: String(doc._id)` onto each lean `SocialLink`).
+- **Fallback Logic:** If `resumeUrl` is missing on legacy records, copies `resumeDriveUrl` in memory before building `resume: { url, fileName, updatedAt }`. Returns `socials` and `resume` both top-level and inside `data`. `resume.url` is `null` only when unset or deleted.
 
 #### `POST /api/v1/config`
 - **Scope:** Protected (`authMiddleware`)
@@ -749,17 +756,10 @@ The `SiteConfig` model manages global metadata as a **singleton document** in th
 
 #### `POST /api/v1/config/resume`
 - **Scope:** Protected (`authMiddleware`)
-- **Multipart Upload:** Dedicated endpoint for resume PDF uploads (`resume`, `resumeFile`, `resumePdf`, `pdf`).
-- **Target Model:** `SiteConfig`
-- **DB Operation:**
-  ```typescript
-  SiteConfig.findOneAndUpdate(
-    {},
-    { $set: { resumeUrl, resumePublicId } },
-    { new: true }
-  )
-  ```
-- **Error Behavior:** If no configuration document exists in the database, returns `404 Not Found` and triggers Cloudinary cleanup of the uploaded PDF asset.
+- **Multipart Upload:** Dedicated legacy endpoint for resume PDF uploads (`resume`, `resumeFile`, `resumePdf`, `pdf`).
+- **Target Model:** `SiteConfig` (shared `saveUploadedResumeToSiteConfig` helper used by `POST /api/v1/admin/resume`)
+- **DB Operation:** Reads existing `resumePublicId`, updates `SiteConfig` with `$set: { resumeUrl, resumePublicId, resumeFileName, resumeUpdatedAt }` (`{ new: true }`), and best-effort destroys any replaced old `resumePublicId` **only** after the DB write succeeds.
+- **Error Behavior:** If no configuration document exists in the database, returns `404 Not Found` and triggers request-owned Cloudinary cleanup (`cleanupUploadedResume`).
 
 ---
 
@@ -875,6 +875,60 @@ The `SiteConfig` model manages global metadata as a **singleton document** in th
 - **Apply Mode (`--apply`):** Clears the legacy contributor arrays and saves affected documents.
 - **Execution Rule:** Never invoked at server boot; manual CLI maintenance tool only.
 
+### 4.10 Get in Touch / Footer APIs (`/api/v1/connect`, `/api/v1/contact`, `/api/v1/admin/*`)
+
+#### `GET /api/v1/connect`
+- **Auth:** Public
+- **DB Operations:** Thin alias calling shared `loadPublicConnectAndConfig()` (`Promise.all([SiteConfig.findOne().lean(), SocialLink.find({ visible: true }).sort({ order: 1, createdAt: 1 }).lean()])`, explicitly mapping `id: String(doc._id)` onto each lean `SocialLink`).
+- **Single Source of Truth:** Reads resume fields directly from `SiteConfig`. `resume.url` is `null` only when no `SiteConfig` exists or the resume is unset/deleted — never for existing active resume assets.
+- **Response (`200 OK`):** `{ success: true, socials, resume, data: { socials, resume } }`.
+
+#### `POST /api/v1/contact`
+- **Auth:** Public (`contactLimiter`: `5 req / 15 min / IP`)
+- **Validation & Honeypot:** Checks optional `honeypot` / `website` (non-empty string returns `201 { success: true, ok: true, id: null }` without writing to DB; non-string returns `400`). Validates `name` (max 120), `email` (lowercased, `isValidEmail`, max 180), and `message` (max 4000).
+- **DB Operations:** `ContactMessage.create({ name, email, message, read: false })`.
+- **Response (`201 Created`):** `{ success: true, ok: true, id, data: { id } }`.
+
+#### `GET /api/v1/admin/socials`
+- **Auth:** Admin
+- **DB Operations:** `SocialLink.find().sort({ order: 1, createdAt: 1 })` (includes hidden items).
+
+#### `POST /api/v1/admin/socials`
+- **Auth:** Admin
+- **Validation:** `label` (1–80), `url` (`isValidSocialUrl`, max 500), `platform`/`icon` (1–50, missing one defaults to the other), integer `order` (default `0`), boolean `visible` (default `true` via `parseBooleanField`).
+- **DB Operations:** `SocialLink.create(...)`. Returns `201 { success: true, data }`.
+
+#### `PATCH /api/v1/admin/socials/:id`
+- **Auth:** Admin
+- **DB Operations:** Validates `Types.ObjectId.isValid(id)` (`400`), validates provided fields, runs `SocialLink.findByIdAndUpdate(id, updateData, { new: true, runValidators: true })` (`404` if missing).
+
+#### `DELETE /api/v1/admin/socials/:id`
+- **Auth:** Admin
+- **DB Operations:** Validates `Types.ObjectId.isValid(id)` (`400`), runs `SocialLink.findByIdAndDelete(id)` (`404` if missing).
+
+#### `POST /api/v1/admin/resume`
+- **Auth:** Admin
+- **Upload Pipeline (`resumeUploadFields` + `processResumeUpload`):** Accepts `resume`, `resumeFile`, `resumePdf`, `pdf`, `file` (PDF only, `%PDF-` magic-byte check, max `15 MB` via `CL_RESUME_MAX_SIZE`; sets `req.uploadFieldMaxMb` so `LIMIT_FILE_SIZE` returns `413` reporting `15 MB`). Strips client-supplied `resumePublicId`, tracks upload ownership via `req.uploadedResumePublicId`, and uploads with collision-free `getUniquePublicId("resume_date")` (bounded retry on duplicate errors under `overwrite: false`, folder `portfolio/site_config/resume`, `resource_type: "auto"`).
+- **DB Operations:** Calls shared `saveUploadedResumeToSiteConfig(req)` writing strictly to `SiteConfig` (`resumeUrl`, `resumePublicId`, `resumeFileName`, `resumeUpdatedAt`). Returns `404` if no `SiteConfig` exists (cleaning up the newly uploaded asset). Best-effort destroys the replaced old `resumePublicId` only after DB commit.
+- **Response (`200 OK`):** `{ success: true, message, url, fileName, updatedAt, data: { url, fileName, updatedAt } }`.
+
+#### `DELETE /api/v1/admin/resume`
+- **Auth:** Admin
+- **DB Operations:** Calls shared `deleteResumeFromSiteConfig()`, clearing `resumeUrl`, `resumePublicId`, `resumeUpdatedAt` to `null` and `resumeFileName` to `"resume.pdf"` in `SiteConfig` **first** (`{ new: false }`, `404` if no `SiteConfig` exists), then best-effort calling `cloudinary.uploader.destroy(oldPublicId)`.
+
+#### `GET /api/v1/admin/messages`
+- **Auth:** Admin
+- **DB Operations:** `Promise.all([ContactMessage.find().sort({ createdAt: -1 }), ContactMessage.countDocuments({ read: false })])`.
+- **Response (`200 OK`):** `{ success: true, count, unreadCount, data }`.
+
+#### `PATCH /api/v1/admin/messages/:id`
+- **Auth:** Admin
+- **DB Operations:** Validates `Types.ObjectId.isValid(id)` (`400`). If `req.body.read` is provided, parses boolean via `parseBooleanField` (`400` if invalid) and runs `findByIdAndUpdate`; otherwise atomically toggles `read` via update pipeline `ContactMessage.findByIdAndUpdate(id, [{ $set: { read: { $not: "$read" } } }], { new: true })` (`404` if missing).
+
+#### `DELETE /api/v1/admin/messages/:id`
+- **Auth:** Admin
+- **DB Operations:** Validates `Types.ObjectId.isValid(id)` (`400`), runs `ContactMessage.findByIdAndDelete(id)` (`404` if missing).
+
 ---
 
 ## 5. Cloudinary & Database Consistency Safeguards
@@ -899,12 +953,12 @@ Because file uploads occur during the Express middleware pipeline **before** the
 ```
 
 - **Protected Assets:** When updating SiteConfig with a new profile picture, previous images are **retained** in `pfpHistory` to facilitate carousel rollback and prevent broken avatar links across client platforms.
-- **Resume Cleanup (`cleanupUploadedResume`):** If `POST /api/v1/config`, `PUT /api/v1/config`, or `POST /api/v1/config/resume` fails due to:
+- **Resume Cleanup (`cleanupUploadedResume`):** If `POST /api/v1/config`, `PUT /api/v1/config`, `POST /api/v1/config/resume`, or `POST /api/v1/admin/resume` fails due to:
   1. Duplicate configuration (`409 Conflict`)
   2. Validation error (`400 Bad Request`)
   3. Database failure (`500 Internal Server Error`)
   
-  The newly uploaded PDF asset is deleted from Cloudinary using `cloudinary.uploader.destroy(resumePublicId)`, keeping storage clean and synchronized with database state.
+  The newly uploaded PDF asset is deleted from Cloudinary using `req.uploadedResumePublicId` (**never** client-supplied `req.body.resumePublicId`), keeping storage clean and synchronized with database state. Incoming `resumePublicId` is stripped across all resume field aliases before validation/upload.
 - **Version Media Cleanup (`cleanupUploadedVersionMedia`):** If `POST /api/v1/projects/:slug/versions` or `PUT /api/v1/projects/:slug/versions/:versionId` fails due to validation error (`400`), missing project/version (`404`), duplicate tag collision (`409`), or database failure (`500`), newly uploaded assets recorded in `req.uploadedMediaAssets` are immediately destroyed via `cloudinary.uploader.destroy(publicId, { resource_type: asset.resourceType })`, ensuring images, videos, and raw 3D models are rolled back with their exact respective resource types.
 - **Gallery Upload Rollback (`cleanupUploadedVersionMedia`):** If adding or updating gallery images on a project (`POST /api/v1/projects`, `POST /api/v1/projects/:slug/gallery`, `PUT /api/v1/projects/:slug/gallery/:imageId`) or version (`POST /api/v1/projects/:slug/versions`, `POST /api/v1/projects/:slug/versions/:versionId/gallery`, `PUT /api/v1/projects/:slug/versions/:versionId/gallery/:imageId`) fails due to validation errors, invalid file MIME types, batch size >10, exceeding 30 gallery items cap, missing project/version, or database failure, all newly uploaded gallery assets are rolled back and destroyed via `cleanupUploadedVersionMedia(req)` with `{ resource_type: "image" }`. Successful mutations and deletions keep Cloudinary assets intact.
 - **URL Validation Upload Rollback:** If any multipart mutation (such as creating/updating a project version, person, experience, site config, or gallery image) successfully processes uploaded files to Cloudinary but subsequently fails due to an invalid URL string in an accompanying field (e.g., malformed `demoUrl`, `deployedLink`, `profileLink`, `resumeUrl`, etc.), all newly uploaded assets from that request are immediately rolled back and destroyed from Cloudinary (`cleanupUploadedVersionMedia`, `cleanupUploadedResume`, or `destroyCloudinaryAsset`), ensuring no orphaned files persist in cloud storage.
@@ -962,8 +1016,19 @@ Because file uploads occur during the Express middleware pipeline **before** the
 | `PUT` | `/api/v1/experiences/:id` | Admin | `Experience` | `findOne()` (pre-check) $\rightarrow$ `findByIdAndUpdate()` | Pre-middleware lookup for org/tag; collision check on org; updates by `_id` |
 | `DELETE` | `/api/v1/experiences/:id` | Admin | `Experience` | `findByIdAndDelete()` | Removes experience by `_id` |
 | `POST` | `/api/v1/experiences/:organization/positions` | Admin | `Experience` | `findOne()` $\rightarrow$ `updateMany()` $\rightarrow$ `findByIdAndUpdate()` | Looks up experience, resets existing `isCurrent: false` if needed, pushes position |
-| `GET` | `/api/v1/config` | Public | `SiteConfig` | `findOne()` | Singleton retrieval; legacy migration fallback |
+| `GET` | `/api/v1/config` | Public | `SiteConfig`, `SocialLink` | `Promise.all` + `findOne().lean()`, `find().sort().lean()` | Unified config + visible socials (`id` mapped) + `resume` metadata |
 | `POST` | `/api/v1/config` | Admin | `SiteConfig` | `findOne()` $\rightarrow$ `create()` | Enforces singleton (rejects if exists with 409); creates initial history |
 | `PUT` | `/api/v1/config` | Admin | `SiteConfig` | `findOne()` $\rightarrow$ `findOneAndUpdate()` | Validates PFP against history; `$push` new PFP to index 0; upserts config |
-| `POST` | `/api/v1/config/resume` | Admin | `SiteConfig` | `findOneAndUpdate()` | Updates `resumeUrl` & `resumePublicId`; cleans up Cloudinary on failure |
+| `POST` | `/api/v1/config/resume` | Admin | `SiteConfig` | `findOne().lean()` $\rightarrow$ `findOneAndUpdate()` | Shared `saveUploadedResumeToSiteConfig` helper; updates `resumeUrl`, `resumePublicId`, `resumeFileName`, `resumeUpdatedAt`; `404` if missing |
 | `GET` | `/api/v1/admin/logs` | Admin | `LogEntry` | `countDocuments()`, `find().sort().skip().limit().lean()` | Filter by `level`, `date`, `month`, `year`; paginated |
+| `GET` | `/api/v1/connect` | Public | `SiteConfig`, `SocialLink` | `Promise.all` + `findOne().lean()`, `find().sort().lean()` | Thin alias sharing `GET /api/v1/config` loader; `resume.url` is `null` only when unset/deleted |
+| `POST` | `/api/v1/contact` | Public | `ContactMessage` | `create()` | `contactLimiter` (`5 req/15 min/IP`); validates fields + optional `honeypot`/`website` |
+| `GET` | `/api/v1/admin/socials` | Admin | `SocialLink` | `find().sort()` | All socials (including hidden) sorted by `order: 1, createdAt: 1` |
+| `POST` | `/api/v1/admin/socials` | Admin | `SocialLink` | `create()` | Validates `label`, `url` (`http:`/`https:`/`mailto:`), `platform`/`icon`, integer `order`, boolean `visible` |
+| `PATCH` | `/api/v1/admin/socials/:id` | Admin | `SocialLink` | `findByIdAndUpdate()` | Partial update / reorder by `_id` |
+| `DELETE` | `/api/v1/admin/socials/:id` | Admin | `SocialLink` | `findByIdAndDelete()` | Removes social link by `_id` |
+| `POST` | `/api/v1/admin/resume` | Admin | `SiteConfig` | `findOne().lean()` $\rightarrow$ `findOneAndUpdate()` | Shared helper; PDF only (`%PDF-`), max `15 MB` (`CL_RESUME_MAX_SIZE`), unique ID + bounded retry, request-owned rollback, `404` if missing |
+| `DELETE` | `/api/v1/admin/resume` | Admin | `SiteConfig` | `findOneAndUpdate({ new: false })` | Clears `SiteConfig` resume fields first, then best-effort Cloudinary destroy; `404` if missing |
+| `GET` | `/api/v1/admin/messages` | Admin | `ContactMessage` | `find().sort()`, `countDocuments()` | Newest first (`createdAt: -1`) with `unreadCount` |
+| `PATCH` | `/api/v1/admin/messages/:id` | Admin | `ContactMessage` | `findByIdAndUpdate()` (pipeline) | Explicit boolean `read` or atomic `{ $not: "$read" }` toggle |
+| `DELETE` | `/api/v1/admin/messages/:id` | Admin | `ContactMessage` | `findByIdAndDelete()` | Removes message by `_id` |

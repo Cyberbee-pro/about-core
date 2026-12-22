@@ -6,3 +6,5 @@ export * from "./Achievement";
 export * from "./Experience";
 export * from "./Certificate";
 export * from "./Person";
+export { SocialLink, type ISocialLink as ISiteSocialLink } from "./SocialLink";
+export * from "./ContactMessage";

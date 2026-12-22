@@ -71,11 +71,12 @@ export const errorMiddleware = async (
     if (customErr.name === "MulterError") {
       if (customErr.code === "LIMIT_FILE_SIZE") {
         const limitMb =
-          customErr.field === "videoDemo"
+          req.uploadFieldMaxMb ??
+          (customErr.field === "videoDemo"
             ? getVideoMaxFileSizeLimit().maxMb
             : typeof customErr.field === "string" && customErr.field.length > 0
               ? getMaxFileSizeLimit().maxMb
-              : (req.uploadTransportMaxMb ?? getMaxFileSizeLimit().maxMb);
+              : (req.uploadTransportMaxMb ?? getMaxFileSizeLimit().maxMb));
         statusCode = 413;
         message = `File size exceeds the maximum allowed limit of ${limitMb} MB`;
       } else {
