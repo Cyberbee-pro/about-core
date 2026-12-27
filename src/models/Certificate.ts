@@ -7,6 +7,7 @@ export interface ICertificate extends Document {
   mediaUrl: string; // Cloudinary path: portfolio/certificate/{org_title_year}.jpg
   organization: string;
   weight: number;
+  featured: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -18,6 +19,7 @@ const CertificateSchema = new Schema<ICertificate>({
   mediaUrl: { type: String, required: true },
   organization: { type: String, required: true, trim: true },
   weight: { type: Number, default: 0 },
+  featured: { type: Boolean, default: false },
 }, { timestamps: true });
 
 export const Certificate = model<ICertificate>("Certificate", CertificateSchema);

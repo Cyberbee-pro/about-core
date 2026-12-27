@@ -1,14 +1,26 @@
 import { Request, Response, NextFunction } from "express";
 import { Certificate } from "../models/Certificate";
-import { escapeRegex, isValidHttpUrl } from "../utils/stringUtils";
+import { isValidHttpUrl } from "../utils/stringUtils";
 
 export const getCertificates = async (
-  _req: Request,
+  req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const certificates = await Certificate.find().sort({ weight: 1, title: 1 });
+    const filter: Record<string, unknown> = {};
+    if (req.query.featured !== undefined) {
+      if (typeof req.query.featured !== "string") {
+        res.status(400).json({
+          success: false,
+          message: "Invalid featured query parameter",
+        });
+        return;
+      }
+      filter.featured = req.query.featured.toLowerCase().trim() === "true";
+    }
+
+    const certificates = await Certificate.find(filter).sort({ weight: 1, title: 1 });
     res.status(200).json({
       success: true,
       count: certificates.length,
@@ -58,20 +70,10 @@ export const createCertificate = async (
       return;
     }
 
-    const existingCert = await Certificate.findOne({
-      title: { $regex: new RegExp(`^${escapeRegex(trimmedTitle)}$`, "i") },
-    });
-
-    if (existingCert) {
-      res.status(409).json({
-        success: false,
-        message: "Certificate title must be unique (duplicate)",
-      });
-      return;
-    }
-
     const weight =
       req.body.weight !== undefined ? Number(req.body.weight) || 0 : 0;
+    const featured =
+      req.body.featured === true || req.body.featured === "true";
 
     const mediaUrl = typeof req.body.mediaUrl === "string" ? req.body.mediaUrl.trim() : "";
     if (mediaUrl !== "") {
@@ -107,6 +109,7 @@ export const createCertificate = async (
       organization:
         typeof req.body.organization === "string" ? req.body.organization.trim() : "",
       weight,
+      featured,
     });
 
     res.status(201).json({
@@ -135,18 +138,6 @@ export const updateCertificate = async (
         return;
       }
       const trimmedTitle = req.body.title.trim();
-      const existingCert = await Certificate.findOne({
-        title: { $regex: new RegExp(`^${escapeRegex(trimmedTitle)}$`, "i") },
-        _id: { $ne: req.params.id },
-      });
-
-      if (existingCert) {
-        res.status(409).json({
-          success: false,
-          message: "Certificate title must be unique (duplicate)",
-        });
-        return;
-      }
       updateData.title = trimmedTitle;
     }
 
@@ -195,6 +186,10 @@ export const updateCertificate = async (
     }
     if (req.body.weight !== undefined) {
       updateData.weight = Number(req.body.weight) || 0;
+    }
+    if (req.body.featured !== undefined) {
+      updateData.featured =
+        req.body.featured === true || req.body.featured === "true";
     }
 
     const updateQuery: Record<string, unknown> = {};
