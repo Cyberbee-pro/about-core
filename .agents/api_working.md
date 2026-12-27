@@ -97,7 +97,7 @@ The database contains **10 core collections**:
 | `projects` | `src/models/Project.ts` | `slug` (Unique, Lowercase)<br>`host` enum (`self`, `people`, default `self`)<br>`forkedFrom` (string/null, default `null`)<br>`timestamps: true` | `skills`: `Types.ObjectId[]` referencing `Skill`<br>`contributors`: join subdocuments referencing `Person` (`{ contributor: ObjectId, role?: string }`, `_id: false`)<br>`hostedBy`: `Types.ObjectId[]` referencing `Person` (empty if `host === "self"`)<br>`versions`: subdocuments (with metadata fields, `contributors`, `socialLinks`, `gallery`, optional `host`, optional `hostedBy`)<br>`gallery`: subdocuments (`IGalleryImage[]`) |
 | `people` | `src/models/Person.ts` | `name` (Unique, Trimmed, case-insensitive)<br>`timestamps: true` | Referenced by `Project.contributors`, `Project.hostedBy`, `Version.contributors`, `Version.hostedBy` |
 | `skills` | `src/models/Skill.ts` | `name` (Unique, Trimmed)<br>`type` enum (`tool`, `language`, `framework`)<br>`timestamps: true` | Referenced by `Project` and `Experience` |
-| `certificates` | `src/models/Certificate.ts` | `timestamps: true`<br>Case-insensitive title uniqueness enforced in controller | Self-contained |
+| `certificates` | `src/models/Certificate.ts` | `timestamps: true`<br>Duplicate titles allowed unconditionally<br>`featured` (`Boolean`, default `false`) | Self-contained |
 | `achievements` | `src/models/Achievement.ts` | `timestamps: true`<br>Case-insensitive title uniqueness enforced in controller | Self-contained |
 | `experiences` | `src/models/Experience.ts` | `tag` enum (`focus`, `extracurricular`)<br>`type` enum (`internship`, `contract`, `freelance`, `full_time`, `part_time`, `club`, `volunteering`)<br>`timestamps: true` | `skills`: `Types.ObjectId[]` referencing `Skill`<br>`positions`: subdocuments |
 | `siteconfigs` | `src/models/SiteConfig.ts` | Singleton document model<br>`resumeUrl` (`string \| null`, default `null`)<br>`resumePublicId` (`string \| null`, default `null`)<br>`resumeFileName` (default `"resume.pdf"`, max 200)<br>`resumeUpdatedAt` (`Date \| null`, default `null`)<br>`timestamps: true` | `pfpHistory`: subdocuments array (`IPfpItem[]`); single source of truth for resume metadata |
@@ -511,7 +511,8 @@ When uploading media files (`image`, `videoDemo`, `threeDModel`) for project ver
 #### `GET /api/v1/certificates`
 - **Scope:** Public
 - **Target Model:** `Certificate`
-- **DB Operation:** `Certificate.find().sort({ weight: 1, title: 1 })`
+- **Query Filter:** Optional `?featured=true|false` (`featured.toLowerCase().trim() === "true"`; non-string query value returns `400`).
+- **DB Operation:** `Certificate.find(filter).sort({ weight: 1, title: 1 })`
 
 #### `GET /api/v1/certificates/:id`
 - **Scope:** Public
@@ -520,41 +521,24 @@ When uploading media files (`image`, `videoDemo`, `threeDModel`) for project ver
 
 #### `POST /api/v1/certificates`
 - **Scope:** Protected (`authMiddleware`)
-- **Multipart Upload:** `mediaUrl` uploaded to Cloudinary (`portfolio/certificate/{org}_{title}_{year}`).
+- **Multipart Upload:** `mediaUrl` uploaded to Cloudinary (`portfolio/certificate/{org}_{title}_{year}_{timestamp}_{random}`).
 - **Target Model:** `Certificate`
-- **DB Operations:**
-  1. **Case-Insensitive Uniqueness Check:**
-     ```typescript
-     Certificate.findOne({
-       title: { $regex: new RegExp(`^${escapeRegex(trimmedTitle)}$`, "i") }
-     })
-     ```
-     Returns `409 Conflict` if duplicate title exists.
-  2. **Create:**
-     ```typescript
-     Certificate.create({ title, description, link, mediaUrl, organization, weight })
-     ```
+- **DB Operation:** `Certificate.create({ title, description, link, mediaUrl, organization, weight, featured })` — duplicate titles are allowed unconditionally (`featured` parsed via `body.featured === true || body.featured === "true"`).
 
 #### `PUT /api/v1/certificates/:id`
 - **Scope:** Protected (`authMiddleware`)
 - **Target Model:** `Certificate`
-- **DB Operations:**
-  1. **Collision Check:**
-     ```typescript
-     Certificate.findOne({
-       title: { $regex: new RegExp(`^${escapeRegex(trimmedTitle)}$`, "i") },
-       _id: { $ne: req.params.id }
-     })
-     ```
-  2. **Update:**
-     ```typescript
-     Certificate.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true })
-     ```
+- **DB Operation:** `Certificate.findByIdAndUpdate(req.params.id, updateQuery, { new: true, runValidators: true })` — no title collision check; conditional `featured` parsing leaves existing value untouched when omitted; `link` set to `""`/`null` is removed via `$unset`.
 
 #### `DELETE /api/v1/certificates/:id`
 - **Scope:** Protected (`authMiddleware`)
 - **Target Model:** `Certificate`
 - **DB Operation:** `Certificate.findByIdAndDelete(req.params.id)`
+
+#### Legacy Unique Title Index Cleanup Script (`scripts/drop-certificate-title-unique-index.ts`)
+- **Dry Run (Default):** `npx ts-node -r tsconfig-paths/register scripts/drop-certificate-title-unique-index.ts`
+- **Apply Mode (`--apply`):** `npx ts-node -r tsconfig-paths/register scripts/drop-certificate-title-unique-index.ts --apply`
+- **Behavior:** Idempotent standalone script that inspects `certificates` indexes and drops only unique indexes on `title` or `normalizedTitle`, preserving `_id_` and non-unique indexes. Never runs on server boot.
 
 ---
 
@@ -1000,10 +984,10 @@ Because file uploads occur during the Express middleware pipeline **before** the
 | `POST` | `/api/v1/skills` | Admin | `Skill` | `findOne()` $\rightarrow$ `create()` | Case-insensitive duplicate check on `name` |
 | `PUT` | `/api/v1/skills/:id` | Admin | `Skill` | `findOne()` $\rightarrow$ `findByIdAndUpdate()` | Duplicate check excluding self; updates by `_id` |
 | `DELETE` | `/api/v1/skills/:id` | Admin | `Skill` | `findByIdAndDelete()` | Removes skill by `_id` |
-| `GET` | `/api/v1/certificates` | Public | `Certificate` | `find().sort()` | Sorted by `weight: 1, title: 1` |
+| `GET` | `/api/v1/certificates` | Public | `Certificate` | `find(filter).sort()` | Optional `?featured=true\|false`; sorted by `weight: 1, title: 1` |
 | `GET` | `/api/v1/certificates/:id` | Public | `Certificate` | `findById()` | By `_id` |
-| `POST` | `/api/v1/certificates` | Admin | `Certificate` | `findOne()` $\rightarrow$ `create()` | Case-insensitive duplicate check on `title` |
-| `PUT` | `/api/v1/certificates/:id` | Admin | `Certificate` | `findOne()` $\rightarrow$ `findByIdAndUpdate()` | Duplicate check excluding self; updates by `_id` |
+| `POST` | `/api/v1/certificates` | Admin | `Certificate` | `create()` | Duplicate titles allowed; parses `featured` (`true`/`"true"`) |
+| `PUT` | `/api/v1/certificates/:id` | Admin | `Certificate` | `findByIdAndUpdate()` | No title uniqueness check; updates by `_id`; conditional `featured` |
 | `DELETE` | `/api/v1/certificates/:id` | Admin | `Certificate` | `findByIdAndDelete()` | Removes certificate by `_id` |
 | `GET` | `/api/v1/achievements` | Public | `Achievement` | `find().sort()` | Sorted by `weight: 1, title: 1` |
 | `GET` | `/api/v1/achievements/:id` | Public | `Achievement` | `findById()` | By `_id` |

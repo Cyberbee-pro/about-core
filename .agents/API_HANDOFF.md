@@ -138,10 +138,10 @@ HTTP Request
 | `PUT` | `/api/v1/skills/:id` | Admin | JSON / Multipart | Update skill by MongoDB ObjectId. Accepts image upload on `logoUrl`. |
 | `DELETE` | `/api/v1/skills/:id` | Admin | `application/json` | Delete skill by MongoDB ObjectId. |
 | **Certificates** | | | | |
-| `GET` | `/api/v1/certificates` | Public | `application/json` | List all certificates sorted by `{ weight: 1, title: 1 }`. |
+| `GET` | `/api/v1/certificates` | Public | `application/json` | List all certificates sorted by `{ weight: 1, title: 1 }`. Supports `?featured=true\|false`. |
 | `GET` | `/api/v1/certificates/:id` | Public | `application/json` | Get single certificate by MongoDB ObjectId. |
-| `POST` | `/api/v1/certificates` | Admin | JSON / Multipart | Create a certificate. Accepts media upload on `mediaUrl`. Unique title. |
-| `PUT` | `/api/v1/certificates/:id` | Admin | JSON / Multipart | Update certificate by MongoDB ObjectId. Accepts media upload on `mediaUrl`. |
+| `POST` | `/api/v1/certificates` | Admin | JSON / Multipart | Create a certificate. Accepts media upload on `mediaUrl` and `featured` boolean. Duplicate titles allowed. |
+| `PUT` | `/api/v1/certificates/:id` | Admin | JSON / Multipart | Update certificate by MongoDB ObjectId. Accepts media upload on `mediaUrl` and optional `featured`. |
 | `DELETE` | `/api/v1/certificates/:id` | Admin | `application/json` | Delete certificate by MongoDB ObjectId. |
 | **Achievements** | | | | |
 | `GET` | `/api/v1/achievements` | Public | `application/json` | List all achievements sorted by `{ weight: 1, title: 1 }`. Supports `?featured=true\|false`. |
@@ -736,7 +736,9 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 #### `GET /api/v1/certificates`
 - **Access**: Public
-- **Sorting**: `{ weight: 1, title: 1 }`
+- **Query Parameters**:
+  - `featured` (optional, `"true"` | `"false"`): Filter certificates by featured status (`featured.toLowerCase().trim() === "true"`). Non-string array values return `400`.
+- **Sorting**: `{ weight: 1, title: 1 }` (ascending `weight`)
 - **Response**: `200 OK` `{ "success": true, "count": 1, "data": [ ...certificates ] }`
 
 #### `GET /api/v1/certificates/:id`
@@ -748,29 +750,37 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 - **Access**: Admin
 - **Content-Type**: `application/json` or `multipart/form-data`
 - **Multipart Field**: `mediaUrl` (max 1 file)
-  - Streamed to `portfolio/certificate/<org>_<title>_<year>`
+  - Streamed to `portfolio/certificate/<org>_<title>_<year>_<timestamp>_<random>` (unique suffix per upload)
 - **Fields**:
-  - `title` (required, string, trimmed; unique case-insensitive)
-  - `description` (optional string, default `""`)
+  - `title` (required, string, trimmed; duplicates allowed unconditionally)
+  - `description` (required, string — `required: true` in `src/models/Certificate.ts`)
   - `organization` (required, string, trimmed)
-  - `mediaUrl` (string URL or file upload)
+  - `mediaUrl` (required string URL or file upload)
   - `link` (optional string URL)
   - `weight` (optional number, default `0`)
+  - `featured` (optional boolean or `"true"` / `"false"` string, default `false`; parsed via `body.featured === true || body.featured === "true"`)
 - **Response**: `201 Created` `{ "success": true, "data": { ...createdCert } }`
-- **Errors**: `400` if title missing; `409` if duplicate title exists.
+- **Errors**: `400` if required fields are missing or URLs are invalid (uploaded asset rolled back on failure).
 
 #### `PUT /api/v1/certificates/:id`
 - **Access**: Admin
 - **Path Parameters**: `:id` (MongoDB ObjectId)
 - **Content-Type**: `application/json` or `multipart/form-data`
 - **Multipart Field**: `mediaUrl`
-- **Fields**: Partial update of `title`, `description`, `organization`, `mediaUrl`, `link`, `weight`.
+- **Fields**: Partial update of `title` (duplicates allowed), `description`, `organization`, `mediaUrl`, `link` (`""` / `null` unsets), `weight`, and `featured` (omitting `featured` leaves existing value unchanged; `"false"` / `false` saves `false`).
 - **Response**: `200 OK` `{ "success": true, "data": { ...updatedCert } }`
 
 #### `DELETE /api/v1/certificates/:id`
 - **Access**: Admin
 - **Path Parameters**: `:id` (MongoDB ObjectId)
 - **Response**: `200 OK` `{ "success": true, "message": "Certificate deleted successfully" }`
+
+#### Legacy Unique Title Index Cleanup Script
+- **Script**: `scripts/drop-certificate-title-unique-index.ts`
+- **Usage**:
+  - Dry run (default): `npx ts-node -r tsconfig-paths/register scripts/drop-certificate-title-unique-index.ts`
+  - Apply: `npx ts-node -r tsconfig-paths/register scripts/drop-certificate-title-unique-index.ts --apply`
+- **Safety**: Idempotent standalone script; drops only unique indexes on `title` or `normalizedTitle`, preserving `_id_` and non-unique indexes. Never runs on server boot.
 
 ---
 
@@ -1482,6 +1492,7 @@ export interface ICertificate {
   mediaUrl: string;
   organization: string;
   weight: number;
+  featured: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1643,7 +1654,7 @@ export interface IContactMessage {
 | `401 Unauthorized` | Auth Failure | Missing or incorrect `ADMIN_SECRET` via `Authorization: Bearer` or `x-admin-token`. |
 | `403 Forbidden` | Origin Forbidden | Request origin not allowed by CORS policy. |
 | `404 Not Found` | Not Found | Route does not exist; resource ID does not exist; project slug not found; unauthenticated attempt to read an `invisible` project. |
-| `409 Conflict` | Duplicate Key | Duplicate project slug; duplicate skill name; duplicate cert title; duplicate achievement title; duplicate experience organization; attempting to `POST /api/v1/config` when config already exists. |
+| `409 Conflict` | Duplicate Key | Duplicate project slug; duplicate skill name; duplicate achievement title; duplicate experience organization; attempting to `POST /api/v1/config` when config already exists. |
 | `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes for non-video files), `CL_RESUME_MAX_SIZE` MB (default `15` MB / `15728640` bytes for `/api/v1/admin/resume`), or `CL_VIDEO_MAX_SIZE` MB (default `100` MB / `104857600` bytes for `videoDemo`) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
 | `429 Too Many Requests` | Rate Limited | Exceeding `apiLimiter` (`120 req/min/IP`), `strictLimiter` (`60 req/min/IP` on `/api/v1/admin*` and `POST`/`PUT`/`PATCH`/`DELETE`), or `contactLimiter` (`5 req/15 min/IP` on `POST /api/v1/contact`). |
 | `500 Server Error` | Server Fault | Unconfigured `ADMIN_SECRET`; database connection failure; unhandled controller crash. |

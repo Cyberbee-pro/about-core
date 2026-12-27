@@ -191,9 +191,7 @@ describe("Certificates API Integration Tests", () => {
     expect(mockDestroy).not.toHaveBeenCalled();
   });
 
-  it("POST /api/v1/certificates rolls back uploaded mediaUrl when title is duplicate (409)", async () => {
-    (Certificate.findOne as jest.Mock).mockResolvedValue({ _id: "cert-1", title: "AWS Cloud Practitioner 2024" });
-
+  it("POST /api/v1/certificates rolls back uploaded mediaUrl when validation fails (400)", async () => {
     const fakeImageBuffer = Buffer.from("fake-cert-image-content");
     const res = await request(app)
       .post("/api/v1/certificates")
@@ -201,91 +199,86 @@ describe("Certificates API Integration Tests", () => {
       .field("title", "AWS Cloud Practitioner 2024")
       .field("organization", "Amazon Web Services")
       .field("description", "Foundational Cloud Certification")
+      .field("link", "javascript:alert(1)")
       .attach("mediaUrl", fakeImageBuffer, {
         filename: "aws-cert.png",
         contentType: "image/png",
       });
 
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(400);
     expect(mockDestroy).toHaveBeenCalledWith(
       expect.stringContaining("portfolio/certificate/"),
       { resource_type: "image" }
     );
   });
 
-  it("a duplicate-title POST /certificates with a file returns 409, destroys only that request's new upload, and leaves existing asset untouched", async () => {
-    const existingCertAsset = "portfolio/certificate/amazon_web_services_aws_cloud_practitioner_2024_2024_existing";
-    const existingCert = {
-      _id: "cert-aws",
-      title: "AWS Cloud Practitioner 2024",
-      organization: "Amazon Web Services",
-      mediaUrl: `https://res.cloudinary.com/demo/image/upload/${existingCertAsset}.png`,
-    };
-    (Certificate.findOne as jest.Mock).mockResolvedValue(existingCert);
+  it("POST /api/v1/certificates allows duplicate titles with multipart uploads and assigns distinct Cloudinary assets", async () => {
+    let counter = 0;
+    (Certificate.create as jest.Mock).mockImplementation((data) =>
+      Promise.resolve({ _id: `cert-dup-${++counter}`, ...data })
+    );
 
-    const res = await request(app)
+    const res1 = await request(app)
       .post("/api/v1/certificates")
       .set("Authorization", "Bearer test-secret-token")
-      .field("title", "aws cloud practitioner 2024")
+      .field("title", "Certificate of participation")
       .field("organization", "Amazon Web Services")
-      .field("description", "Duplicate upload attempt")
-      .attach("mediaUrl", Buffer.from("new-cert-file"), {
-        filename: "aws-cert.png",
+      .field("description", "First participation cert")
+      .attach("mediaUrl", Buffer.from("cert-file-1"), {
+        filename: "cert-1.png",
         contentType: "image/png",
       });
 
-    expect(res.status).toBe(409);
-    expect(res.body.success).toBe(false);
-    expect(res.body.message).toContain("duplicate");
+    const res2 = await request(app)
+      .post("/api/v1/certificates")
+      .set("Authorization", "Bearer test-secret-token")
+      .field("title", "certificate of participation")
+      .field("organization", "Amazon Web Services")
+      .field("description", "Second participation cert")
+      .attach("mediaUrl", Buffer.from("cert-file-2"), {
+        filename: "cert-2.png",
+        contentType: "image/png",
+      });
 
-    // The failing request uploaded a new asset with unique suffix which must be destroyed
-    expect(mockDestroy).toHaveBeenCalledWith(
-      expect.stringMatching(/portfolio\/certificate\/amazon_web_services_aws_cloud_practitioner_2024_2024_\d+_[a-z0-9]+/),
-      { resource_type: "image" }
-    );
-    // The existing cert asset must NOT be destroyed
-    expect(mockDestroy).not.toHaveBeenCalledWith(
-      existingCertAsset,
-      expect.anything()
-    );
+    expect(res1.status).toBe(201);
+    expect(res2.status).toBe(201);
+    expect(res1.body.data._id).not.toBe(res2.body.data._id);
+    expect(mockUploadCalls).toHaveLength(2);
+    expect(mockUploadCalls[0].public_id).not.toBe(mockUploadCalls[1].public_id);
+    expect(mockDestroy).not.toHaveBeenCalled();
   });
 
-  it("three duplicate certificate POSTs sent back-to-back leave the existing asset untouched", async () => {
-    const existingCertAsset = "portfolio/certificate/amazon_web_services_aws_cloud_practitioner_2024_2024_original";
-    const existingCert = {
-      _id: "cert-aws",
-      title: "AWS Cloud Practitioner 2024",
-      organization: "Amazon Web Services",
-      mediaUrl: `https://res.cloudinary.com/demo/image/upload/${existingCertAsset}.png`,
-    };
-    (Certificate.findOne as jest.Mock).mockResolvedValue(existingCert);
+  it("three duplicate certificate POSTs sent back-to-back all succeed without destroying any asset", async () => {
+    let counter = 0;
+    (Certificate.create as jest.Mock).mockImplementation((data) =>
+      Promise.resolve({ _id: `cert-batch-${++counter}`, ...data })
+    );
 
+    const ids: string[] = [];
     for (let i = 0; i < 3; i++) {
       const res = await request(app)
         .post("/api/v1/certificates")
         .set("Authorization", "Bearer test-secret-token")
         .field("title", "AWS Cloud Practitioner 2024")
         .field("organization", "Amazon Web Services")
-        .field("description", `Duplicate attempt ${i}`)
+        .field("description", `Participation ${i}`)
         .attach("mediaUrl", Buffer.from(`cert-file-${i}`), {
           filename: `aws-cert-${i}.png`,
           contentType: "image/png",
         });
 
-      expect(res.status).toBe(409);
+      expect(res.status).toBe(201);
+      ids.push(res.body.data._id);
     }
 
-    // Three new assets were destroyed (one for each failed request)
-    expect(mockDestroy).toHaveBeenCalledTimes(3);
-    // The existing cert asset was NEVER destroyed
-    expect(mockDestroy).not.toHaveBeenCalledWith(
-      existingCertAsset,
-      expect.anything()
-    );
+    expect(new Set(ids).size).toBe(3);
+    expect(mockDestroy).not.toHaveBeenCalled();
   });
 
-  it("POST /api/v1/certificates with duplicate title returns 409", async () => {
-    (Certificate.findOne as jest.Mock).mockResolvedValue({ title: "Test Cert" });
+  it("POST /api/v1/certificates allows creating a certificate with a duplicate title (JSON)", async () => {
+    (Certificate.create as jest.Mock).mockImplementation((data) =>
+      Promise.resolve({ _id: "cert-dup-json", ...data })
+    );
     const res = await request(app)
       .post("/api/v1/certificates")
       .set("Authorization", "Bearer test-secret-token")
@@ -297,9 +290,88 @@ describe("Certificates API Integration Tests", () => {
         organization: "Cert Org",
         weight: 0,
       });
-    expect(res.status).toBe(409);
-    expect(res.body.success).toBe(false);
-    expect(res.body.message).toContain("duplicate");
+    expect(res.status).toBe(201);
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.title).toBe("Test Cert");
+    expect(Certificate.findOne).not.toHaveBeenCalled();
+  });
+
+  it("GET /api/v1/certificates supports ?featured=true|false filter and keeps { weight: 1, title: 1 } sort", async () => {
+    const sortMock = jest.fn().mockResolvedValue([]);
+    (Certificate.find as jest.Mock).mockReturnValue({ sort: sortMock });
+
+    const resTrue = await request(app).get("/api/v1/certificates?featured=true");
+    expect(resTrue.status).toBe(200);
+    expect(Certificate.find).toHaveBeenCalledWith({ featured: true });
+    expect(sortMock).toHaveBeenCalledWith({ weight: 1, title: 1 });
+
+    const resFalse = await request(app).get("/api/v1/certificates?featured=FALSE");
+    expect(resFalse.status).toBe(200);
+    expect(Certificate.find).toHaveBeenCalledWith({ featured: false });
+
+    const resAll = await request(app).get("/api/v1/certificates");
+    expect(resAll.status).toBe(200);
+    expect(Certificate.find).toHaveBeenCalledWith({});
+  });
+
+  it("POST and PUT /api/v1/certificates parse featured boolean and multipart strings safely", async () => {
+    (Certificate.create as jest.Mock).mockImplementation((data) =>
+      Promise.resolve({ _id: "cert-feat", ...data })
+    );
+
+    const createTrue = await request(app)
+      .post("/api/v1/certificates")
+      .set("Authorization", "Bearer test-secret-token")
+      .field("title", "Featured Cert")
+      .field("organization", "Org")
+      .field("description", "Desc")
+      .field("mediaUrl", "https://example.com/a.png")
+      .field("featured", "true");
+    expect(createTrue.status).toBe(201);
+    expect(createTrue.body.data.featured).toBe(true);
+
+    const createFalseStr = await request(app)
+      .post("/api/v1/certificates")
+      .set("Authorization", "Bearer test-secret-token")
+      .field("title", "Non-Featured Cert")
+      .field("organization", "Org")
+      .field("description", "Desc")
+      .field("mediaUrl", "https://example.com/b.png")
+      .field("featured", "false");
+    expect(createFalseStr.status).toBe(201);
+    expect(createFalseStr.body.data.featured).toBe(false);
+
+    const createOmitted = await request(app)
+      .post("/api/v1/certificates")
+      .set("Authorization", "Bearer test-secret-token")
+      .send({
+        title: "Default Featured Cert",
+        organization: "Org",
+        description: "Desc",
+        mediaUrl: "https://example.com/c.png",
+      });
+    expect(createOmitted.status).toBe(201);
+    expect(createOmitted.body.data.featured).toBe(false);
+
+    await request(app)
+      .put("/api/v1/certificates/cert-feat")
+      .set("Authorization", "Bearer test-secret-token")
+      .send({ featured: "false" });
+    expect(Certificate.findByIdAndUpdate).toHaveBeenLastCalledWith(
+      "cert-feat",
+      { $set: { featured: false } },
+      { new: true, runValidators: true }
+    );
+
+    await request(app)
+      .put("/api/v1/certificates/cert-feat")
+      .set("Authorization", "Bearer test-secret-token")
+      .send({ weight: 3 });
+    expect(Certificate.findByIdAndUpdate).toHaveBeenLastCalledWith(
+      "cert-feat",
+      { $set: { weight: 3 } },
+      { new: true, runValidators: true }
+    );
   });
 
   it("PUT /api/v1/certificates/:id updates a certificate (admin protected)", async () => {
