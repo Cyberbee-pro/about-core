@@ -10,7 +10,7 @@ import { migrateSiteConfigResumeUrl } from "./models/SiteConfig";
 import { dbLoggerMiddleware } from "./middlewares/dbLoggerMiddleware";
 import { notFoundMiddleware, errorMiddleware } from "./middlewares/errorMiddleware";
 import { getHealth } from "./controllers/configController";
-import { getConnectData, submitContactMessage } from "./controllers/connectController";
+import { getConnectData } from "./controllers/connectController";
 import projectRoutes from "./routes/projectRoutes";
 import skillRoutes from "./routes/skillRoutes";
 import personRoutes from "./routes/personRoutes";
@@ -22,7 +22,6 @@ import logRoutes from "./routes/logRoutes";
 import adminProjectRoutes from "./routes/adminProjectRoutes";
 import adminSocialRoutes from "./routes/adminSocialRoutes";
 import adminResumeRoutes from "./routes/adminResumeRoutes";
-import adminMessageRoutes from "./routes/adminMessageRoutes";
 
 const app: Application = express();
 app.disable("x-powered-by");
@@ -71,7 +70,9 @@ const strictLimiter = rateLimit({
     if (shouldSkipRateLimit()) {
       return true;
     }
-    const isAdminPath = req.originalUrl.startsWith("/api/v1/admin");
+    const pathname = req.originalUrl.split("?")[0].toLowerCase();
+    const isAdminPath =
+      pathname === "/api/v1/admin" || pathname.startsWith("/api/v1/admin/");
     const isWriteMethod =
       req.method === "POST" ||
       req.method === "PUT" ||
@@ -82,18 +83,6 @@ const strictLimiter = rateLimit({
   message: {
     success: false,
     message: "Too many requests, please try again later.",
-  },
-});
-
-const contactLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  skip: shouldSkipRateLimit,
-  message: {
-    success: false,
-    message: "Too many contact submissions, please try again later.",
   },
 });
 
@@ -264,12 +253,10 @@ app.use("/api/v1/achievements", achievementRoutes);
 app.use("/api/v1/experiences", experienceRoutes);
 app.use("/api/v1/config", configRoutes);
 app.get("/api/v1/connect", getConnectData);
-app.post("/api/v1/contact", contactLimiter, submitContactMessage);
 app.use("/api/v1/admin/logs", logRoutes);
 app.use("/api/v1/admin/projects", adminProjectRoutes);
 app.use("/api/v1/admin/socials", adminSocialRoutes);
 app.use("/api/v1/admin/resume", adminResumeRoutes);
-app.use("/api/v1/admin/messages", adminMessageRoutes);
 
 // Catch 404 & Centralized Error Handler
 app.use(notFoundMiddleware);

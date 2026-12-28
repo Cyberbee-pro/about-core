@@ -1,9 +1,10 @@
 import { Schema, model, Document } from "mongoose";
-import { isValidSocialUrl } from "../utils/stringUtils";
+import { isValidHttpUrl, isValidSocialUrl, isValidSubaddress } from "../utils/stringUtils";
 
 export interface ISocialLink extends Document {
   label: string;
   url: string;
+  subaddress?: string;
   platform: string;
   icon?: string;
   order: number;
@@ -26,8 +27,27 @@ const SocialLinkSchema = new Schema<ISocialLink>(
       trim: true,
       maxlength: 500,
       validate: {
-        validator: (val: string) => isValidSocialUrl(val),
-        message: "url must be a valid http, https, or mailto URL",
+        validator: function (this: { platform?: string; getUpdate?: unknown }, val: string) {
+          if (this && typeof this.getUpdate === "function") {
+            return isValidSocialUrl(val);
+          }
+          if (typeof this.platform === "string" && this.platform.trim().toLowerCase() === "email") {
+            return /^mailto:/i.test(val) && isValidSocialUrl(val);
+          }
+          return isValidHttpUrl(val);
+        },
+        message: "url must be a valid http or https URL (or canonical mailto: URL for email platform)",
+      },
+    },
+    subaddress: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 64,
+      validate: {
+        validator: (val: string) => val === "" || isValidSubaddress(val),
+        message:
+          "subaddress must be 1-64 characters containing only letters, digits, '.', '_', or '-'",
       },
     },
     platform: {

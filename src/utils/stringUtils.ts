@@ -86,10 +86,12 @@ export const normalizeHttpUrl = (urlString: unknown): string | null => {
 };
 
 const DOMAIN_LABEL_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+const EMAIL_LOCAL_ATOM_REGEX = /^[a-zA-Z0-9!#$%&'*+\-/=?^_`{|}~]+$/;
 
 /**
  * Validates an email address without nested-quantifier regexes (ReDoS-safe).
- * Enforces max length 180 chars, valid ASCII domain labels, and rejects whitespace/control characters.
+ * Enforces max length 180 chars, RFC 5322 dot-atom local-part characters (no quoted strings),
+ * valid ASCII domain labels, and rejects whitespace/control characters.
  */
 export const isValidEmail = (email: unknown): boolean => {
   if (typeof email !== "string") return false;
@@ -106,6 +108,9 @@ export const isValidEmail = (email: unknown): boolean => {
   if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return false;
   if (domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) return false;
 
+  const localAtoms = local.split(".");
+  if (localAtoms.some((atom) => !EMAIL_LOCAL_ATOM_REGEX.test(atom))) return false;
+
   const labels = domain.split(".");
   if (labels.length < 2) return false;
   if (labels.some((label) => !DOMAIN_LABEL_REGEX.test(label))) return false;
@@ -113,8 +118,123 @@ export const isValidEmail = (email: unknown): boolean => {
   return true;
 };
 
+const SUBADDRESS_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
+
+/**
+ * Validates an RFC 5233 email subaddress tag (without leading '+').
+ * Allows ASCII alphanumeric characters, '.', '_', and '-', max 64 chars.
+ */
+export const isValidSubaddress = (tag: unknown): boolean => {
+  if (typeof tag !== "string") return false;
+  if (!tag || tag.length > 64) return false;
+  return SUBADDRESS_REGEX.test(tag);
+};
+
+export interface NormalizedEmailSocialResult {
+  url?: string;
+  subaddress?: string;
+  error?: string;
+}
+
+/**
+ * Normalizes a bare email address or mailto: URI plus optional RFC 5233 subaddress
+ * into a canonical `mailto:<local>[+<subaddress>]@<domain>` URI.
+ * Preserves dots in the local part exactly as entered (never strips Gmail dots).
+ */
+export const normalizeEmailSocialUrl = (
+  rawUrl: unknown,
+  explicitSubaddress?: unknown
+): NormalizedEmailSocialResult => {
+  if (typeof rawUrl !== "string") {
+    return { error: "url must be a valid email address or mailto URL" };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    return { error: "url must be a valid email address or mailto URL" };
+  }
+
+  let address = trimmed;
+  if (/^mailto:/i.test(address)) {
+    let rawAddress = address.slice(7);
+    const qIndex = rawAddress.indexOf("?");
+    if (qIndex !== -1) {
+      rawAddress = rawAddress.slice(0, qIndex);
+    }
+    if (rawAddress.includes("#")) {
+      return { error: "url must be a valid email address or mailto URL" };
+    }
+    try {
+      address = decodeURIComponent(rawAddress);
+    } catch {
+      return { error: "url contains malformed percent-encoding" };
+    }
+  }
+
+  if (!isValidEmail(address)) {
+    return { error: "url must be a valid email address or mailto URL" };
+  }
+
+  const atIndex = address.indexOf("@");
+  const rawLocal = address.slice(0, atIndex);
+  const domain = address.slice(atIndex + 1);
+
+  const plusIndex = rawLocal.indexOf("+");
+  const baseLocal = plusIndex === -1 ? rawLocal : rawLocal.slice(0, plusIndex);
+  const parsedTag = plusIndex === -1 ? "" : rawLocal.slice(plusIndex + 1);
+
+  if (!baseLocal || !isValidEmail(`${baseLocal}@${domain}`)) {
+    return { error: "url must be a valid email address or mailto URL" };
+  }
+
+  let finalSubaddress = parsedTag;
+
+  if (explicitSubaddress !== undefined && explicitSubaddress !== null) {
+    if (typeof explicitSubaddress !== "string") {
+      return { error: "subaddress must be a string" };
+    }
+    let cleaned = explicitSubaddress.trim();
+    if (cleaned.startsWith("+")) {
+      cleaned = cleaned.slice(1);
+    }
+    if (cleaned !== "" && !isValidSubaddress(cleaned)) {
+      return {
+        error:
+          "subaddress must be 1-64 characters containing only letters, digits, '.', '_', or '-'",
+      };
+    }
+    finalSubaddress = cleaned;
+  } else if (finalSubaddress !== "" && !isValidSubaddress(finalSubaddress)) {
+    return {
+      error:
+        "subaddress must be 1-64 characters containing only letters, digits, '.', '_', or '-'",
+    };
+  }
+
+  const canonicalLocal = finalSubaddress ? `${baseLocal}+${finalSubaddress}` : baseLocal;
+  const canonicalEmail = `${canonicalLocal}@${domain}`;
+  if (!isValidEmail(canonicalEmail)) {
+    return { error: "Composed email address exceeds valid length or format" };
+  }
+
+  // RFC 6068 percent-encode reserved local-part chars (?, #, %, etc.) while keeping '+' separator literal
+  const encodedBase = encodeURIComponent(baseLocal);
+  const encodedLocal = finalSubaddress
+    ? `${encodedBase}+${encodeURIComponent(finalSubaddress)}`
+    : encodedBase;
+  const canonicalUrl = `mailto:${encodedLocal}@${domain}`;
+  if (canonicalUrl.length > 500) {
+    return { error: "url must be at most 500 characters" };
+  }
+
+  return {
+    url: canonicalUrl,
+    subaddress: finalSubaddress,
+  };
+};
+
 /**
  * Validates a social link URL: allows http:, https:, or mailto: with a valid email address.
+ * Decodes mailto: address part once (rejecting malformed percent-encoding and unencoded '#').
  * Rejects javascript:, data:, vbscript:, file:, ftp:, relative paths, and control chars.
  */
 export const isValidSocialUrl = (urlString: unknown): boolean => {
@@ -126,8 +246,15 @@ export const isValidSocialUrl = (urlString: unknown): boolean => {
   if (/^mailto:/i.test(trimmed)) {
     const remainder = trimmed.slice(7);
     const qIndex = remainder.indexOf("?");
-    const address = qIndex === -1 ? remainder : remainder.slice(0, qIndex);
-    return isValidEmail(address);
+    const rawAddress = qIndex === -1 ? remainder : remainder.slice(0, qIndex);
+    if (!rawAddress || rawAddress.includes("#")) return false;
+    let decodedAddress: string;
+    try {
+      decodedAddress = decodeURIComponent(rawAddress);
+    } catch {
+      return false;
+    }
+    return isValidEmail(decodedAddress);
   }
 
   return isValidHttpUrl(trimmed);
