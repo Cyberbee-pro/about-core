@@ -736,6 +736,7 @@ describe("about-core API & Middleware Integration Tests", () => {
     });
 
     it("PUT /api/v1/config rejects update when required fields are missing", async () => {
+      (SiteConfig.findOne as jest.Mock).mockResolvedValue(null);
       const incompleteConfig = {
         name: "Shibraj D.",
       };

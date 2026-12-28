@@ -69,7 +69,7 @@ HTTP Request
     - **SiteConfig**: `pfpUrl`, `resumeUrl`
     - **Gallery**: `galleryImage` (PUT `/gallery/:imageId`)
   - **URL Validation Notes**:
-    - **SocialLink**: `url` is validated with `isValidSocialUrl` (allows absolute `http:`, `https:`, or `mailto:` with a valid email address; rejects `javascript:`, `data:`, `vbscript:`, `file:`, `ftp:`, relative paths, whitespace, and control chars).
+    - **SocialLink**: For non-`email` platforms, `url` is strictly validated with `isValidHttpUrl` (`http:` or `https:` only; `mailto:` and bare emails rejected with `400`). For `platform === "email"`, accepts a bare email address or `mailto:` URI plus optional RFC 5233 `subaddress` (preserving dots in local part, stripping a single leading `+`), normalized into canonical `mailto:<local>[+<subaddress>]@<domain>`.
   - **Clearing Rule**: Empty strings (`""`) continue to clear optional fields without triggering URL validation.
   - Uploaded multipart files via Cloudinary middleware are unaffected as they receive validated `https://res.cloudinary.com/...` delivery URLs.
 - **Response Format**: All responses are JSON.
@@ -164,19 +164,14 @@ HTTP Request
 | `GET` | `/api/v1/admin/logs` | Admin | `application/json` | Query and filter persisted HTTP request logs with date/level filters and pagination. |
 | **Connect / Footer (Public)** | | | | |
 | `GET` | `/api/v1/connect` | Public | `application/json` | Thin alias sharing the `GET /api/v1/config` loader; returns `{ socials, resume }` (visible socials sorted by `order` asc + `SiteConfig` resume metadata). |
-| `POST` | `/api/v1/contact` | Public | `application/json` | Rate-limited (`5 req / 15 min / IP`) contact form submission with optional honeypot check. |
 | **Admin Socials** | | | | |
 | `GET` | `/api/v1/admin/socials` | Admin | `application/json` | List all social links (including hidden) sorted by `{ order: 1, createdAt: 1 }`. |
-| `POST` | `/api/v1/admin/socials` | Admin | `application/json` | Create a social link (`label`, `url`, `platform`/`icon`, `order`, `visible`). |
-| `PATCH` | `/api/v1/admin/socials/:id` | Admin | `application/json` | Partially update or reorder a social link by ObjectId. |
+| `POST` | `/api/v1/admin/socials` | Admin | `application/json` | Create a social link (`label`, `url`, optional `subaddress` for `email`, `platform`/`icon`, `order`, `visible`). |
+| `PATCH` | `/api/v1/admin/socials/:id` | Admin | `application/json` | Partially update or reorder a social link by ObjectId (supports clearing `email` `subaddress` with `""`). |
 | `DELETE` | `/api/v1/admin/socials/:id` | Admin | `application/json` | Delete a social link by ObjectId. |
 | **Admin Resume** | | | | |
 | `POST` | `/api/v1/admin/resume` | Admin | Multipart (`<= 15 MB`) | Upload a PDF resume (`%PDF-` magic-byte verified) via the shared `SiteConfig` helper (`404` if no `SiteConfig` exists). |
 | `DELETE` | `/api/v1/admin/resume` | Admin | `application/json` | Clear `SiteConfig` resume fields to `null` first, then best-effort remove the old asset from Cloudinary (`404` if no `SiteConfig` exists). |
-| **Admin Messages** | | | | |
-| `GET` | `/api/v1/admin/messages` | Admin | `application/json` | List contact messages newest first with `unreadCount`. |
-| `PATCH` | `/api/v1/admin/messages/:id` | Admin | `application/json` | Set explicit boolean `read` or toggle `read` when omitted. |
-| `DELETE` | `/api/v1/admin/messages/:id` | Admin | `application/json` | Delete a contact message by ObjectId. |
 
 ---
 
@@ -1171,7 +1166,7 @@ Tags are free-form strings validated and normalized strictly in this sequential 
 
 ---
 
-### 4.10 Get in Touch / Footer (`/api/v1/connect`, `/api/v1/contact`, `/api/v1/admin/*`)
+### 4.10 Get in Touch / Footer (`/api/v1/connect`, `/api/v1/admin/socials`, `/api/v1/admin/resume`)
 
 #### `GET /api/v1/connect`
 - **Access**: Public
@@ -1226,35 +1221,26 @@ Tags are free-form strings validated and normalized strictly in this sequential 
   }
   ```
 
-#### `POST /api/v1/contact`
-- **Access**: Public (rate-limited via `contactLimiter`: `5` requests / `15` minutes / IP; `429 Too Many Requests` when exceeded; respects `ENABLE_RATE_LIMIT_IN_TEST` in test mode)
-- **Request Body (`application/json`)**:
-  - `name`: required trimmed string (`1–120` chars)
-  - `email`: required trimmed valid email string (`<= 180` chars, stored lowercased)
-  - `message`: required trimmed string (`1–4000` chars)
-  - `honeypot` / `website`: optional empty string. Non-empty string silently returns `201 { "success": true, "ok": true, "id": null }` without persisting to MongoDB. Non-string value returns `400 Bad Request`.
-- **Response (`201 Created`)**:
-  ```json
-  {
-    "success": true,
-    "ok": true,
-    "id": "665f...",
-    "data": { "id": "665f..." }
-  }
-  ```
-
 #### `GET /api/v1/admin/socials`
 - **Access**: Admin
 - **Response (`200 OK`)**: `{ "success": true, "count": <n>, "data": SocialLink[] }` sorted by `{ order: 1, createdAt: 1 }` (includes `visible: false`).
 
 #### `POST /api/v1/admin/socials`
 - **Access**: Admin
-- **Request Body (`application/json`)**: `label` (required, 1–80 chars), `url` (required, validated `http:`/`https:`/`mailto:`, max 500 chars), `platform` and/or `icon` (at least one required, 1–50 chars; missing field defaults to the other), `order` (optional integer, default `0`), `visible` (optional boolean, default `true`).
-- **Response (`201 Created`)**: `{ "success": true, "data": SocialLink }`.
+- **Request Body (`application/json`)**:
+  - `label` (required, 1–80 chars)
+  - `platform` and/or `icon` (at least one required, 1–50 chars; missing field defaults to the other)
+  - `url` (required, max 500 chars):
+    - **Non-`email` platforms**: strictly `http://` or `https://` (`mailto:` and bare emails rejected with `400`; non-empty `subaddress` rejected with `400`).
+    - **`platform === "email"` (case-insensitive)**: accepts a bare email address (e.g. `cyb.shibrajdas@gmail.com`) or `mailto:` URI (strips leading `mailto:` and `?query`). Preserves dots in the local part exactly as entered. Stored as canonical `mailto:<local>[+<subaddress>]@<domain>`.
+  - `subaddress` (optional string, `email` platform only; `<= 64` chars): strips a single leading `+`, allows `[a-zA-Z0-9._-]`, no whitespace/`@`/`+`. If `url` is `mailto:local+tag@domain` with no explicit `subaddress`, `tag` is parsed as `subaddress`. An explicit `subaddress` wins (`""` clears the tag).
+  - `order` (optional integer, default `0`)
+  - `visible` (optional boolean, default `true`)
+- **Response (`201 Created`)**: `{ "success": true, "data": SocialLink }` (includes canonical `url` and `subaddress`).
 
 #### `PATCH /api/v1/admin/socials/:id`
 - **Access**: Admin
-- **Behavior**: Partial update / reorder (`label`, `url`, `platform`, `icon`, `order`, `visible`). Invalid ObjectId returns `400`; missing ID returns `404`.
+- **Behavior**: Partial update / reorder (`label`, `url`, `subaddress`, `platform`, `icon`, `order`, `visible`). Re-normalizes `email` `url` and `subaddress` whenever `url`, `subaddress`, or `platform` is updated (`subaddress: ""` clears the tag and rewrites `url` to `mailto:<local>@<domain>`). Rejects non-`email` links using `mailto:`, bare email, or non-empty `subaddress` with `400`. Invalid ObjectId returns `400`; missing ID returns `404`.
 - **Response (`200 OK`)**: `{ "success": true, "data": SocialLink }`.
 
 #### `DELETE /api/v1/admin/socials/:id`
@@ -1303,20 +1289,6 @@ Tags are free-form strings validated and normalized strictly in this sequential 
   }
   ```
 
-#### `GET /api/v1/admin/messages`
-- **Access**: Admin
-- **Response (`200 OK`)**: `{ "success": true, "count": <n>, "unreadCount": <u_n>, "data": ContactMessage[] }` sorted by `{ createdAt: -1 }` (newest first).
-
-#### `PATCH /api/v1/admin/messages/:id`
-- **Access**: Admin
-- **Behavior**: If `req.body.read` is provided, validates boolean (`true`/`false`/`"true"`/`"false"`, else `400`) and updates it; if `read` is omitted, atomically toggles `read` via MongoDB update pipeline (`[{ $set: { read: { $not: "$read" } } }]`). Invalid ObjectId returns `400`; missing ID returns `404`.
-- **Response (`200 OK`)**: `{ "success": true, "data": ContactMessage }`.
-
-#### `DELETE /api/v1/admin/messages/:id`
-- **Access**: Admin
-- **Behavior**: Deletes message by ObjectId (`400` invalid ID, `404` not found).
-- **Response (`200 OK`)**: `{ "success": true, "data": ContactMessage }`.
-
 ---
 
 ## 5. Authentication
@@ -1335,7 +1307,7 @@ x-admin-token: <ADMIN_SECRET>
 - If `ADMIN_SECRET` is not set on the server, protected routes return `500 Internal Server Error`.
 - Requests missing or supplying an invalid secret return `401 Unauthorized` with `{ "success": false, "message": "Unauthorized: Invalid or missing admin credentials" }`.
 - The `GET /api/v1/projects/:slug` endpoint is accessible publicly, but will dynamically check for admin credentials. If valid credentials are supplied, it allows viewing `invisible` draft projects.
-- **Rate Limiting**: `strictLimiter` (`60 req / min / IP`) applies to `/api/v1/admin*` and write methods (`POST`, `PUT`, `PATCH`, `DELETE`). `POST /api/v1/contact` additionally enforces `contactLimiter` (`5 req / 15 min / IP`).
+- **Rate Limiting**: `strictLimiter` (`60 req / min / IP`) applies to `/api/v1/admin*` and write methods (`POST`, `PUT`, `PATCH`, `DELETE`).
 - **Frontend Security**: Never bundle `ADMIN_SECRET` in client-facing viewer code or public environment variables. Only the administrative dashboard may supply this token.
 
 ---
@@ -1614,12 +1586,13 @@ Barreled as `SocialLink` and `type ISiteSocialLink` in `src/models/index.ts` (to
 export interface ISiteSocialLink {
   id: string;
   _id: string;
-  label: string;      // required, trimmed, max 80 chars
-  url: string;        // required, trimmed, max 500 chars; validated http:/https:/mailto:
-  platform: string;   // required, trimmed, max 50 chars
-  icon?: string;      // trimmed, max 50 chars (defaults to platform on POST)
-  order: number;      // integer, default 0
-  visible: boolean;   // default true
+  label: string;       // required, trimmed, max 80 chars
+  url: string;         // required, trimmed, max 500 chars; http/https (or canonical mailto: for email)
+  subaddress?: string; // optional RFC 5233 tag for email platform, default "", max 64 chars
+  platform: string;    // required, trimmed, max 50 chars
+  icon?: string;       // trimmed, max 50 chars (defaults to platform on POST)
+  order: number;       // integer, default 0
+  visible: boolean;    // default true
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1628,19 +1601,8 @@ export interface ISiteSocialLink {
 ### 7.10 Resume Asset (Retired — Unified onto `SiteConfig`)
 The standalone `ResumeAsset` collection/model has been removed. Resume state (`resumeUrl`, `resumePublicId`, `resumeFileName`, `resumeUpdatedAt`) lives directly on `SiteConfig` (Section `7.6`) as the single source of truth shared by `GET /api/v1/config`, `GET /api/v1/connect`, `POST /api/v1/config/resume`, `POST /api/v1/admin/resume`, and `DELETE /api/v1/admin/resume`.
 
-### 7.11 Contact Message (`ContactMessage`)
-Indexes: `{ createdAt: -1 }`, `{ read: 1, createdAt: -1 }`.
-```ts
-export interface IContactMessage {
-  id: string;
-  _id: string;
-  name: string;       // required, trimmed, max 120 chars
-  email: string;      // required, trimmed, lowercased, validated, max 180 chars
-  message: string;    // required, trimmed, max 4000 chars
-  read: boolean;      // default false
-  createdAt: Date;
-}
-```
+### 7.11 Contact Message (Removed)
+The `ContactMessage` model, public `POST /api/v1/contact`, and `/api/v1/admin/messages*` endpoints have been removed from the API (no existing live `contactmessages` collection was dropped or modified).
 
 ---
 
@@ -1656,7 +1618,7 @@ export interface IContactMessage {
 | `404 Not Found` | Not Found | Route does not exist; resource ID does not exist; project slug not found; unauthenticated attempt to read an `invisible` project. |
 | `409 Conflict` | Duplicate Key | Duplicate project slug; duplicate skill name; duplicate achievement title; duplicate experience organization; attempting to `POST /api/v1/config` when config already exists. |
 | `413 Payload Too Large` | Upload Too Large | Multer upload exceeding `CL_MAX_SIZE` MB (default `10` MB / `10485760` bytes for non-video files), `CL_RESUME_MAX_SIZE` MB (default `15` MB / `15728640` bytes for `/api/v1/admin/resume`), or `CL_VIDEO_MAX_SIZE` MB (default `100` MB / `104857600` bytes for `videoDemo`) returns `{ "success": false, "message": "File size exceeds the maximum allowed limit of <N> MB" }`; Cloudinary provider size rejections return `413` with Cloudinary's limit message (e.g. `"Cloudinary rejected upload: File size too large. Maximum is 10 MB."`). |
-| `429 Too Many Requests` | Rate Limited | Exceeding `apiLimiter` (`120 req/min/IP`), `strictLimiter` (`60 req/min/IP` on `/api/v1/admin*` and `POST`/`PUT`/`PATCH`/`DELETE`), or `contactLimiter` (`5 req/15 min/IP` on `POST /api/v1/contact`). |
+| `429 Too Many Requests` | Rate Limited | Exceeding `apiLimiter` (`120 req/min/IP`) or `strictLimiter` (`60 req/min/IP` on `/api/v1/admin*` and `POST`/`PUT`/`PATCH`/`DELETE`). |
 | `500 Server Error` | Server Fault | Unconfigured `ADMIN_SECRET`; database connection failure; unhandled controller crash. |
 
 ---
@@ -1680,8 +1642,7 @@ export interface IContactMessage {
 5. **Timeline / Experience**:
    - Call `GET /api/v1/experiences` to render career progression. Group roles by organization and sort nested `positions` by `startDate` descending.
 6. **Get in Touch / Footer**:
-   - Call `GET /api/v1/connect` to populate visible footer social links (already ordered ascending) and the downloadable resume link (`resume.url`, `resume.fileName`, `resume.updatedAt`).
-   - Submit contact forms to `POST /api/v1/contact` with `{ name, email, message }` (and optionally an empty hidden `honeypot` or `website` input). Handle `429` rate-limit responses gracefully.
+   - Call `GET /api/v1/config` (or `GET /api/v1/connect`) to populate visible footer social links (already ordered ascending, with `email` links normalized to canonical `mailto:` URIs and optional `subaddress`) and the downloadable resume link (`resume.url`, `resume.fileName`, `resume.updatedAt`).
 
 ### 9.2 Admin Dashboard
 

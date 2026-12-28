@@ -63,11 +63,15 @@ import request from "supertest";
 import { Writable } from "stream";
 import { app } from "@/server";
 import { SocialLink } from "@/models/SocialLink";
-import { ContactMessage } from "@/models/ContactMessage";
 import { SiteConfig } from "@/models/SiteConfig";
 import { Project } from "@/models/Project";
 import { Experience } from "@/models/Experience";
-import { isValidEmail, isValidSocialUrl } from "@/utils/stringUtils";
+import {
+  isValidEmail,
+  isValidSocialUrl,
+  isValidSubaddress,
+  normalizeEmailSocialUrl,
+} from "@/utils/stringUtils";
 
 const AUTH_HEADER = { Authorization: "Bearer test-secret-token" };
 const MINIMAL_PDF_BUFFER = Buffer.from("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF", "utf8");
@@ -94,7 +98,6 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
     failRemainingUploads = 0;
     await Promise.all([
       SocialLink.deleteMany({}),
-      ContactMessage.deleteMany({}),
       SiteConfig.deleteMany({}),
       Project.deleteMany({}),
       Experience.deleteMany({}),
@@ -132,10 +135,73 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
       expect(isValidSocialUrl("/relative/path")).toBe(false);
       expect(isValidSocialUrl(null)).toBe(false);
     });
+
+    it("isValidSubaddress and normalizeEmailSocialUrl preserve local dots and normalize RFC 5233 subaddresses", () => {
+      expect(isValidSubaddress("approach")).toBe(true);
+      expect(isValidSubaddress("work.2026_hire-me")).toBe(true);
+      expect(isValidSubaddress("")).toBe(false);
+      expect(isValidSubaddress("a+b")).toBe(false);
+      expect(isValidSubaddress("bad tag")).toBe(false);
+      expect(isValidSubaddress("a@b")).toBe(false);
+      expect(isValidSubaddress("a".repeat(65))).toBe(false);
+
+      expect(normalizeEmailSocialUrl("cyb.shibrajdas@gmail.com", "approach")).toEqual({
+        url: "mailto:cyb.shibrajdas+approach@gmail.com",
+        subaddress: "approach",
+      });
+      expect(normalizeEmailSocialUrl("cyb.shibrajdas@gmail.com", "+work")).toEqual({
+        url: "mailto:cyb.shibrajdas+work@gmail.com",
+        subaddress: "work",
+      });
+      expect(
+        normalizeEmailSocialUrl("mailto:cyb.shibrajdas+fromuri@gmail.com?subject=Hi")
+      ).toEqual({
+        url: "mailto:cyb.shibrajdas+fromuri@gmail.com",
+        subaddress: "fromuri",
+      });
+      expect(
+        normalizeEmailSocialUrl("mailto:cyb.shibrajdas+old@gmail.com", "override")
+      ).toEqual({
+        url: "mailto:cyb.shibrajdas+override@gmail.com",
+        subaddress: "override",
+      });
+      expect(
+        normalizeEmailSocialUrl("mailto:cyb.shibrajdas+old@gmail.com", "")
+      ).toEqual({
+        url: "mailto:cyb.shibrajdas@gmail.com",
+        subaddress: "",
+      });
+      expect(normalizeEmailSocialUrl("cyb.shibrajdas@gmail.com", "a+b").error).toBeDefined();
+      expect(normalizeEmailSocialUrl("cyb.shibrajdas@gmail.com", "bad tag").error).toBeDefined();
+      expect(normalizeEmailSocialUrl("cyb.shibrajdas@gmail.com", "a@b").error).toBeDefined();
+      expect(normalizeEmailSocialUrl("cyb.shibrajdas@gmail.com", "++double").error).toBeDefined();
+      expect(normalizeEmailSocialUrl("alice@exa/mple.com").error).toBeDefined();
+
+      // RFC 5322 dot-atom local-part validation & RFC 6068 mailto percent-encoding
+      expect(isValidEmail("alice:bob@example.com")).toBe(false);
+      expect(isValidEmail('"alice"@example.com')).toBe(false);
+      expect(isValidEmail("alice?jobs@example.com")).toBe(true);
+      expect(isValidEmail("alice#tag@example.com")).toBe(true);
+      expect(isValidSocialUrl("mailto:alice%3Fjobs@example.com")).toBe(true);
+      expect(isValidSocialUrl("mailto:alice?jobs@example.com")).toBe(false);
+      expect(isValidSocialUrl("mailto:alice%ZZ@example.com")).toBe(false);
+      expect(normalizeEmailSocialUrl("mailto:alice%ZZ@example.com").error).toBeDefined();
+
+      const encoded = normalizeEmailSocialUrl("alice?jobs@example.com");
+      expect(encoded).toEqual({
+        url: "mailto:alice%3Fjobs@example.com",
+        subaddress: "",
+      });
+      // Re-normalizing an already-encoded mailto: URI must NOT double-encode %3F -> %253F
+      expect(normalizeEmailSocialUrl(encoded.url)).toEqual({
+        url: "mailto:alice%3Fjobs@example.com",
+        subaddress: "",
+      });
+    });
   });
 
   describe("Admin Auth Protection", () => {
-    it("rejects unauthenticated requests to all new admin endpoints with 401", async () => {
+    it("rejects unauthenticated requests to remaining admin endpoints with 401", async () => {
       const dummyId = new Types.ObjectId().toString();
       const responses = await Promise.all([
         request(app).get("/api/v1/admin/socials"),
@@ -144,9 +210,6 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
         request(app).delete(`/api/v1/admin/socials/${dummyId}`),
         request(app).post("/api/v1/admin/resume"),
         request(app).delete("/api/v1/admin/resume"),
-        request(app).get("/api/v1/admin/messages"),
-        request(app).patch(`/api/v1/admin/messages/${dummyId}`).send({ read: true }),
-        request(app).delete(`/api/v1/admin/messages/${dummyId}`),
       ]);
 
       for (const res of responses) {
@@ -224,85 +287,22 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
     });
   });
 
-  describe("POST /api/v1/contact", () => {
-    it("stores valid contact message and returns 201 with ok: true and id", async () => {
-      const res = await request(app).post("/api/v1/contact").send({
-        name: "  Alice Smith  ",
-        email: "  Alice+tag@Sub.Example.COM  ",
-        message: "  Hello from the portfolio footer!  ",
-        honeypot: "",
-      });
+  describe("Removed Contact Message Endpoints", () => {
+    it("returns 404 for POST /api/v1/contact and GET/PATCH/DELETE /api/v1/admin/messages*", async () => {
+      const dummyId = new Types.ObjectId().toString();
+      const responses = await Promise.all([
+        request(app).post("/api/v1/contact").send({
+          name: "Alice",
+          email: "alice@example.com",
+          message: "Hello",
+        }),
+        request(app).get("/api/v1/admin/messages").set(AUTH_HEADER),
+        request(app).patch(`/api/v1/admin/messages/${dummyId}`).set(AUTH_HEADER).send({ read: true }),
+        request(app).delete(`/api/v1/admin/messages/${dummyId}`).set(AUTH_HEADER),
+      ]);
 
-      expect(res.status).toBe(201);
-      expect(res.body.success).toBe(true);
-      expect(res.body.ok).toBe(true);
-      expect(typeof res.body.id).toBe("string");
-
-      const saved = await ContactMessage.findById(res.body.id);
-      expect(saved).not.toBeNull();
-      expect(saved?.name).toBe("Alice Smith");
-      expect(saved?.email).toBe("alice+tag@sub.example.com");
-      expect(saved?.message).toBe("Hello from the portfolio footer!");
-      expect(saved?.read).toBe(false);
-    });
-
-    it("rejects invalid payloads including alice@exa/mple.com with 400 and does not persist", async () => {
-      const invalidPayloads = [
-        { name: "", email: "a@example.com", message: "Hi" },
-        { name: 123, email: "a@example.com", message: "Hi" },
-        { name: "a".repeat(121), email: "a@example.com", message: "Hi" },
-        { name: "Alice", email: "invalid-email", message: "Hi" },
-        { name: "Alice", email: "alice@exa/mple.com", message: "Hi" },
-        { name: "Alice", email: `${"a".repeat(175)}@example.com`, message: "Hi" },
-        { name: "Alice", email: "a@example.com", message: "   " },
-        { name: "Alice", email: "a@example.com", message: "x".repeat(4001) },
-        { name: "Alice", email: "a@example.com", message: "Hi", honeypot: 123 },
-      ];
-
-      for (const payload of invalidPayloads) {
-        const res = await request(app).post("/api/v1/contact").send(payload);
-        expect(res.status).toBe(400);
-        expect(res.body.success).toBe(false);
-      }
-
-      expect(await ContactMessage.countDocuments({})).toBe(0);
-    });
-
-    it("silently drops non-empty honeypot submissions without storing in DB", async () => {
-      const res = await request(app).post("/api/v1/contact").send({
-        name: "Bot",
-        email: "bot@spam.example",
-        message: "Buy things",
-        website: "https://spam.example",
-      });
-
-      expect(res.status).toBe(201);
-      expect(res.body.ok).toBe(true);
-      expect(res.body.id).toBeNull();
-      expect(await ContactMessage.countDocuments({})).toBe(0);
-    });
-
-    it("rate-limits repeated submissions per IP when enabled in test mode", async () => {
-      const prev = process.env.ENABLE_RATE_LIMIT_IN_TEST;
-      process.env.ENABLE_RATE_LIMIT_IN_TEST = "true";
-      try {
-        const statuses: number[] = [];
-        for (let i = 0; i < 6; i++) {
-          const res = await request(app).post("/api/v1/contact").send({
-            name: `Sender ${i}`,
-            email: `sender${i}@example.com`,
-            message: "Testing rate limit",
-          });
-          statuses.push(res.status);
-        }
-        expect(statuses.slice(0, 5)).toEqual([201, 201, 201, 201, 201]);
-        expect(statuses[5]).toBe(429);
-      } finally {
-        if (prev === undefined) {
-          delete process.env.ENABLE_RATE_LIMIT_IN_TEST;
-        } else {
-          process.env.ENABLE_RATE_LIMIT_IN_TEST = prev;
-        }
+      for (const res of responses) {
+        expect(res.status).toBe(404);
       }
     });
   });
@@ -329,12 +329,16 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
         .send({
           label: "Email",
           url: "mailto:dev+work@sub.example.com?subject=Hi",
+          platform: "email",
           icon: "mail",
           order: 1,
           visible: false,
         });
       expect(create2.status).toBe(201);
-      expect(create2.body.data.platform).toBe("mail");
+      expect(create2.body.data.platform).toBe("email");
+      expect(create2.body.data.icon).toBe("mail");
+      expect(create2.body.data.url).toBe("mailto:dev+work@sub.example.com");
+      expect(create2.body.data.subaddress).toBe("work");
       expect(create2.body.data.visible).toBe(false);
 
       const listAll = await request(app)
@@ -369,6 +373,130 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
       expect(await SocialLink.countDocuments({})).toBe(1);
     });
 
+    it("supports structured email social links with bare email, dots preserved, subaddress add/update/clear, and GET /api/v1/config output", async () => {
+      await SiteConfig.create({
+        name: "Shibraj",
+        jobTitles: ["Engineer"],
+        resumeUrl: null,
+        statusMessage: "Online",
+        bioSummary: "Bio",
+      });
+
+      // Create with bare email + subaddress
+      const created = await request(app)
+        .post("/api/v1/admin/socials")
+        .set(AUTH_HEADER)
+        .send({
+          label: "Email",
+          platform: "email",
+          url: "cyb.shibrajdas@gmail.com",
+          subaddress: "approach",
+          order: 1,
+          visible: true,
+        });
+      expect(created.status).toBe(201);
+      expect(created.body.data.url).toBe("mailto:cyb.shibrajdas+approach@gmail.com");
+      expect(created.body.data.subaddress).toBe("approach");
+
+      const id = created.body.data.id;
+
+      // Verify GET /api/v1/config returns canonical mailto + subaddress
+      const cfg1 = await request(app).get("/api/v1/config");
+      expect(cfg1.status).toBe(200);
+      expect(cfg1.body.socials).toHaveLength(1);
+      expect(cfg1.body.socials[0].url).toBe("mailto:cyb.shibrajdas+approach@gmail.com");
+      expect(cfg1.body.socials[0].subaddress).toBe("approach");
+
+      // Update subaddress only with leading '+'
+      const updatedTag = await request(app)
+        .patch(`/api/v1/admin/socials/${id}`)
+        .set(AUTH_HEADER)
+        .send({ subaddress: "+hiring" });
+      expect(updatedTag.status).toBe(200);
+      expect(updatedTag.body.data.url).toBe("mailto:cyb.shibrajdas+hiring@gmail.com");
+      expect(updatedTag.body.data.subaddress).toBe("hiring");
+
+      // Clear subaddress with ""
+      const cleared = await request(app)
+        .patch(`/api/v1/admin/socials/${id}`)
+        .set(AUTH_HEADER)
+        .send({ subaddress: "" });
+      expect(cleared.status).toBe(200);
+      expect(cleared.body.data.url).toBe("mailto:cyb.shibrajdas@gmail.com");
+      expect(cleared.body.data.subaddress).toBe("");
+
+      const cfg2 = await request(app).get("/api/v1/config");
+      expect(cfg2.body.socials[0].url).toBe("mailto:cyb.shibrajdas@gmail.com");
+      expect(cfg2.body.socials[0].subaddress).toBe("");
+
+      // Reject invalid email or invalid subaddress on email platform
+      for (const badBody of [
+        { label: "Bad Email", platform: "email", url: "not-an-email" },
+        { label: "Bad Email", platform: "email", url: "alice@exa/mple.com" },
+        { label: "Bad Sub", platform: "email", url: "cyb.shibrajdas@gmail.com", subaddress: "bad tag" },
+        { label: "Bad Sub", platform: "email", url: "cyb.shibrajdas@gmail.com", subaddress: "a@b" },
+        { label: "Bad Sub", platform: "email", url: "cyb.shibrajdas@gmail.com", subaddress: "a+b" },
+      ]) {
+        const res = await request(app)
+          .post("/api/v1/admin/socials")
+          .set(AUTH_HEADER)
+          .send(badBody);
+        expect(res.status).toBe(400);
+      }
+
+      // Non-email platforms reject mailto:, bare email, and non-empty subaddress
+      for (const badNonEmail of [
+        { label: "GitHub", platform: "github", url: "mailto:dev@example.com" },
+        { label: "GitHub", platform: "github", url: "dev@example.com" },
+        { label: "GitHub", platform: "github", url: "https://github.com/dev", subaddress: "work" },
+      ]) {
+        const res = await request(app)
+          .post("/api/v1/admin/socials")
+          .set(AUTH_HEADER)
+          .send(badNonEmail);
+        expect(res.status).toBe(400);
+      }
+
+      // Patching platform from email -> github without an https:// URL fails with 400
+      const badPlatformSwitch = await request(app)
+        .patch(`/api/v1/admin/socials/${id}`)
+        .set(AUTH_HEADER)
+        .send({ platform: "github" });
+      expect(badPlatformSwitch.status).toBe(400);
+
+      // Reserved char '?' in local part persists encoded and is never double-encoded on re-save
+      const reservedEmail = await request(app)
+        .post("/api/v1/admin/socials")
+        .set(AUTH_HEADER)
+        .send({
+          label: "Jobs Email",
+          platform: "email",
+          url: "alice?jobs@example.com",
+          order: 2,
+          visible: true,
+        });
+      expect(reservedEmail.status).toBe(201);
+      expect(reservedEmail.body.data.url).toBe("mailto:alice%3Fjobs@example.com");
+      expect(reservedEmail.body.data.subaddress).toBe("");
+
+      const reSaved = await request(app)
+        .patch(`/api/v1/admin/socials/${reservedEmail.body.data.id}`)
+        .set(AUTH_HEADER)
+        .send({ url: "mailto:alice%3Fjobs@example.com" });
+      expect(reSaved.status).toBe(200);
+      expect(reSaved.body.data.url).toBe("mailto:alice%3Fjobs@example.com");
+
+      // Confirm GET /api/v1/admin/socials reads back subaddress verbatim
+      const listSocials = await request(app)
+        .get("/api/v1/admin/socials")
+        .set(AUTH_HEADER);
+      const foundJobs = listSocials.body.data.find(
+        (s: { id: string }) => s.id === reservedEmail.body.data.id
+      );
+      expect(foundJobs.url).toBe("mailto:alice%3Fjobs@example.com");
+      expect(foundJobs.subaddress).toBe("");
+    });
+
     it("rejects invalid social URLs (including mailto:alice@exa/mple.com), invalid order, and invalid/missing IDs", async () => {
       const badUrl = await request(app)
         .post("/api/v1/admin/socials")
@@ -379,7 +507,7 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
       const badMailto = await request(app)
         .post("/api/v1/admin/socials")
         .set(AUTH_HEADER)
-        .send({ label: "Bad Mail", url: "mailto:alice@exa/mple.com", platform: "mail" });
+        .send({ label: "Bad Mail", url: "mailto:alice@exa/mple.com", platform: "email" });
       expect(badMailto.status).toBe(400);
 
       const badOrder = await request(app)
@@ -633,103 +761,133 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
         .set(AUTH_HEADER);
       expect(noFile.status).toBe(400);
     });
-  });
 
-  describe("Admin Messages Inbox & Atomic Read Toggle", () => {
-    it("lists messages newest-first with unreadCount, toggles/sets read, and deletes", async () => {
-      const older = await ContactMessage.create({
-        name: "First",
-        email: "first@example.com",
-        message: "Older message",
-        read: false,
+    it("clears legacy resumeDriveUrl on DELETE /api/v1/admin/resume while untouched legacy docs still fall back", async () => {
+      await SiteConfig.collection.insertOne({
+        name: "Legacy Dev",
+        jobTitles: ["Engineer"],
+        resumeDriveUrl: "https://drive.google.com/file/d/legacy-id/view",
+        statusMessage: "Online",
+        bioSummary: "Legacy bio",
+        pfpHistory: [],
         createdAt: new Date("2026-01-01T00:00:00.000Z"),
-      });
-      const newer = await ContactMessage.create({
-        name: "Second",
-        email: "second@example.com",
-        message: "Newer message",
-        read: false,
-        createdAt: new Date("2026-01-02T00:00:00.000Z"),
+        updatedAt: new Date("2026-01-01T00:00:00.000Z"),
       });
 
-      const listRes = await request(app)
-        .get("/api/v1/admin/messages")
-        .set(AUTH_HEADER);
-      expect(listRes.status).toBe(200);
-      expect(listRes.body.count).toBe(2);
-      expect(listRes.body.unreadCount).toBe(2);
-      expect(listRes.body.data.map((m: { name: string }) => m.name)).toEqual([
-        "Second",
-        "First",
-      ]);
+      // Untouched legacy doc still falls back cleanly
+      const beforeDel = await request(app).get("/api/v1/connect");
+      expect(beforeDel.status).toBe(200);
+      expect(beforeDel.body.resume.url).toBe("https://drive.google.com/file/d/legacy-id/view");
 
-      // Toggle read by omitting body.read
-      const toggled = await request(app)
-        .patch(`/api/v1/admin/messages/${newer._id}`)
-        .set(AUTH_HEADER)
-        .send({});
-      expect(toggled.status).toBe(200);
-      expect(toggled.body.data.read).toBe(true);
-
-      const listAfterToggle = await request(app)
-        .get("/api/v1/admin/messages")
-        .set(AUTH_HEADER);
-      expect(listAfterToggle.body.unreadCount).toBe(1);
-
-      // Explicit read: false
-      const setUnread = await request(app)
-        .patch(`/api/v1/admin/messages/${newer._id}`)
-        .set(AUTH_HEADER)
-        .send({ read: false });
-      expect(setUnread.status).toBe(200);
-      expect(setUnread.body.data.read).toBe(false);
-
-      // Invalid read value
-      const badRead = await request(app)
-        .patch(`/api/v1/admin/messages/${newer._id}`)
-        .set(AUTH_HEADER)
-        .send({ read: "maybe" });
-      expect(badRead.status).toBe(400);
-
-      // Delete
+      // DELETE clears resumeDriveUrl too so neither reader resurrects it
       const delRes = await request(app)
-        .delete(`/api/v1/admin/messages/${older._id}`)
+        .delete("/api/v1/admin/resume")
         .set(AUTH_HEADER);
       expect(delRes.status).toBe(200);
-      expect(await ContactMessage.countDocuments({})).toBe(1);
 
-      // Invalid / missing IDs
-      expect(
-        (await request(app).patch("/api/v1/admin/messages/bad-id").set(AUTH_HEADER).send({ read: true })).status
-      ).toBe(400);
-      expect(
-        (await request(app).delete(`/api/v1/admin/messages/${older._id}`).set(AUTH_HEADER)).status
-      ).toBe(404);
+      const rawAfterDel = await SiteConfig.collection.findOne({});
+      expect(rawAfterDel?.resumeUrl).toBeNull();
+      expect(rawAfterDel?.resumeDriveUrl).toBeUndefined();
+
+      const [cfgAfter, connAfter] = await Promise.all([
+        request(app).get("/api/v1/config"),
+        request(app).get("/api/v1/connect"),
+      ]);
+      expect(cfgAfter.body.resume).toEqual({ url: null, fileName: "resume.pdf", updatedAt: null });
+      expect(connAfter.body.resume).toEqual({ url: null, fileName: "resume.pdf", updatedAt: null });
     });
 
-    it("atomically toggles read when two omit-read PATCH requests run concurrently", async () => {
-      const msg = await ContactMessage.create({
-        name: "Race Test",
-        email: "race@example.com",
-        message: "Concurrent toggle",
-        read: false,
-      });
+    it("allows PUT /api/v1/config with resumeUrl: null after deletion, persists resumeFileName/resumeUpdatedAt on upload, and preserves resumeUpdatedAt on unrelated edits", async () => {
+      // 1. Create config with uploaded resume PDF -> persists resumeFileName & resumeUpdatedAt
+      const created = await request(app)
+        .post("/api/v1/config")
+        .set(AUTH_HEADER)
+        .field("name", "Shibraj")
+        .field("jobTitles", JSON.stringify(["Engineer"]))
+        .field("statusMessage", "Online")
+        .field("bioSummary", "Bio 1")
+        .attach("resume", MINIMAL_PDF_BUFFER, {
+          filename: "initial-cv.pdf",
+          contentType: "application/pdf",
+        });
+      expect(created.status).toBe(201);
+      expect(created.body.data.resumeFileName).toBe("initial-cv.pdf");
+      expect(created.body.data.resumeUpdatedAt).toBeTruthy();
+      const initialUpdatedAt = created.body.data.resumeUpdatedAt;
 
-      const [r1, r2] = await Promise.all([
-        request(app)
-          .patch(`/api/v1/admin/messages/${msg._id}`)
-          .set(AUTH_HEADER)
-          .send({}),
-        request(app)
-          .patch(`/api/v1/admin/messages/${msg._id}`)
-          .set(AUTH_HEADER)
-          .send({}),
-      ]);
+      // 2. Unrelated PUT edit without uploading a new resume preserves resumeUpdatedAt
+      const unrelatedEdit = await request(app)
+        .put("/api/v1/config")
+        .set(AUTH_HEADER)
+        .send({
+          name: "Shibraj D.",
+          jobTitles: ["Engineer"],
+          statusMessage: "Shipping",
+          bioSummary: "Bio 2",
+        });
+      expect(unrelatedEdit.status).toBe(200);
+      expect(unrelatedEdit.body.data.name).toBe("Shibraj D.");
+      expect(unrelatedEdit.body.data.resumeUpdatedAt).toBe(initialUpdatedAt);
+      expect(unrelatedEdit.body.data.resumeFileName).toBe("initial-cv.pdf");
 
-      expect(r1.status).toBe(200);
-      expect(r2.status).toBe(200);
-      const after = await ContactMessage.findById(msg._id);
-      expect(after?.read).toBe(false);
+      // 3. PUT with new uploaded resume updates resumeFileName & resumeUpdatedAt
+      await new Promise((r) => setTimeout(r, 15));
+      const replaced = await request(app)
+        .put("/api/v1/config")
+        .set(AUTH_HEADER)
+        .field("name", "Shibraj D.")
+        .field("jobTitles", JSON.stringify(["Engineer"]))
+        .field("statusMessage", "Shipping")
+        .field("bioSummary", "Bio 3")
+        .attach("resume", MINIMAL_PDF_BUFFER, {
+          filename: "updated-cv.pdf",
+          contentType: "application/pdf",
+        });
+      expect(replaced.status).toBe(200);
+      expect(replaced.body.data.resumeFileName).toBe("updated-cv.pdf");
+      expect(replaced.body.data.resumeUpdatedAt).not.toBe(initialUpdatedAt);
+
+      // 4. Delete resume, then update name/bio with resumeUrl: null (and with omitted resumeUrl)
+      expect((await request(app).delete("/api/v1/admin/resume").set(AUTH_HEADER)).status).toBe(200);
+
+      const editWithNull = await request(app)
+        .put("/api/v1/config")
+        .set(AUTH_HEADER)
+        .send({
+          name: "Shibraj Updated",
+          jobTitles: ["Architect"],
+          resumeUrl: null,
+          statusMessage: "Available",
+          bioSummary: "Bio without resume",
+        });
+      expect(editWithNull.status).toBe(200);
+      expect(editWithNull.body.data.name).toBe("Shibraj Updated");
+      expect(editWithNull.body.data.resumeUrl).toBeNull();
+
+      // Reject whitespace-only or invalid non-http(s) resumeUrl string
+      const badWhitespace = await request(app)
+        .put("/api/v1/config")
+        .set(AUTH_HEADER)
+        .send({
+          name: "Shibraj",
+          jobTitles: ["Architect"],
+          resumeUrl: "   ",
+          statusMessage: "Available",
+          bioSummary: "Bio",
+        });
+      expect(badWhitespace.status).toBe(400);
+
+      const badScheme = await request(app)
+        .put("/api/v1/config")
+        .set(AUTH_HEADER)
+        .send({
+          name: "Shibraj",
+          jobTitles: ["Architect"],
+          resumeUrl: "javascript:alert(1)",
+          statusMessage: "Available",
+          bioSummary: "Bio",
+        });
+      expect(badScheme.status).toBe(400);
     });
   });
 
@@ -837,7 +995,25 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
       expect(parsed.data.socials).toEqual(parsed.socials);
     });
 
-    it("allows PATCH method on admin preflight OPTIONS requests", async () => {
+    it("routes uppercase GET /api/v1/ADMIN/socials through strictLimiter (limit 60, not 120)", async () => {
+      const prev = process.env.ENABLE_RATE_LIMIT_IN_TEST;
+      process.env.ENABLE_RATE_LIMIT_IN_TEST = "true";
+      try {
+        const res = await request(app)
+          .get("/api/v1/ADMIN/socials")
+          .set(AUTH_HEADER);
+        expect(res.status).toBe(200);
+        expect(res.headers["ratelimit-limit"]).toBe("60");
+      } finally {
+        if (prev === undefined) {
+          delete process.env.ENABLE_RATE_LIMIT_IN_TEST;
+        } else {
+          process.env.ENABLE_RATE_LIMIT_IN_TEST = prev;
+        }
+      }
+    });
+
+    it("allows PATCH method, origin, and requested headers on admin preflight OPTIONS requests", async () => {
       const prevOrigin = process.env.CLIENT_ORIGIN;
       process.env.CLIENT_ORIGIN = "https://admin.example.com";
       try {
@@ -848,7 +1024,10 @@ describe("Connect, Socials, Resume & Contact Messages Integration Tests", () => 
           .set("Access-Control-Request-Headers", "Content-Type, Authorization");
 
         expect(res.status).toBe(204);
+        expect(res.headers["access-control-allow-origin"]).toBe("https://admin.example.com");
         expect(res.headers["access-control-allow-methods"]).toContain("PATCH");
+        expect(res.headers["access-control-allow-headers"]).toContain("Content-Type");
+        expect(res.headers["access-control-allow-headers"]).toContain("Authorization");
       } finally {
         if (prevOrigin === undefined) {
           delete process.env.CLIENT_ORIGIN;

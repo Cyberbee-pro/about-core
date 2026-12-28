@@ -72,6 +72,7 @@ export const loadPublicConnectAndConfig = async (): Promise<{
     return {
       ...plain,
       id: plain._id !== undefined ? String(plain._id) : plain.id,
+      ...(plain.subaddress !== undefined ? { subaddress: plain.subaddress } : { subaddress: "" }),
     };
   });
 
@@ -229,7 +230,8 @@ export type DeleteResumeResult =
     };
 
 export const deleteResumeFromSiteConfig = async (): Promise<DeleteResumeResult> => {
-  // Clear SiteConfig fields FIRST so a failed Cloudinary destroy never leaves a dangling URL
+  // Clear SiteConfig fields FIRST (including legacy resumeDriveUrl) so a failed
+  // Cloudinary destroy or subsequent read never resurrects a deleted resume
   const previousConfig = await SiteConfig.findOneAndUpdate(
     {},
     {
@@ -239,8 +241,11 @@ export const deleteResumeFromSiteConfig = async (): Promise<DeleteResumeResult> 
         resumeFileName: "resume.pdf",
         resumeUpdatedAt: null,
       },
+      $unset: {
+        resumeDriveUrl: "",
+      },
     },
-    { new: false }
+    { new: false, strict: false }
   );
 
   if (!previousConfig) {
@@ -295,14 +300,19 @@ const parseJobTitles = (input: unknown): string[] | undefined => {
 
 const validateSiteConfigPayload = (
   body: Record<string, unknown>,
-  parsedJobTitles: string[] | undefined
+  parsedJobTitles: string[] | undefined,
+  options: { allowNullResume?: boolean; allowOmittedResume?: boolean } = {}
 ): string[] => {
   const missing: string[] = [];
   const { name, resumeUrl, statusMessage, bioSummary } = body;
 
   if (typeof name !== "string" || !name.trim()) missing.push("name");
   if (!Array.isArray(parsedJobTitles) || parsedJobTitles.length === 0) missing.push("jobTitles");
-  if (typeof resumeUrl !== "string" || !resumeUrl.trim()) missing.push("resumeUrl");
+  const isValidNullResume = options.allowNullResume && resumeUrl === null;
+  const isValidOmittedResume = options.allowOmittedResume && resumeUrl === undefined;
+  if (!isValidNullResume && !isValidOmittedResume && (typeof resumeUrl !== "string" || !resumeUrl.trim())) {
+    missing.push("resumeUrl");
+  }
   if (typeof statusMessage !== "string" || !statusMessage.trim()) missing.push("statusMessage");
   if (typeof bioSummary !== "string" || !bioSummary.trim()) missing.push("bioSummary");
 
@@ -423,12 +433,19 @@ export const createSiteConfig = async (
       });
     }
 
+    const uploadedResume = hasUploadedResumeFile(req);
+    const resumeFileName =
+      typeof req.body.resumeFileName === "string" && req.body.resumeFileName.trim()
+        ? sanitizeResumeFilename(path.basename(req.body.resumeFileName.trim())) || "resume.pdf"
+        : "resume.pdf";
+
     const config = await SiteConfig.create({
       name: (name as string).trim(),
       ...(typeof pfpUrl === "string" ? { pfpUrl: pfpUrl.trim() } : {}),
       ...(typeof pfpPublicId === "string" ? { pfpPublicId: pfpPublicId.trim() } : {}),
       resumeUrl: (resumeUrl as string).trim(),
       ...(typeof resumePublicId === "string" ? { resumePublicId: sanitizeResumePublicId(resumePublicId.trim()) } : {}),
+      ...(uploadedResume ? { resumeFileName, resumeUpdatedAt: new Date() } : {}),
       pfpHistory: initialHistory,
       jobTitles: parsedJobTitles!,
       statusMessage: (statusMessage as string).trim(),
@@ -463,8 +480,12 @@ export const updateSiteConfig = async (
       bioSummary,
     } = req.body;
 
+    const existingConfig = await SiteConfig.findOne();
     const parsedJobTitles = parseJobTitles(jobTitles);
-    const missingFields = validateSiteConfigPayload(req.body, parsedJobTitles);
+    const missingFields = validateSiteConfigPayload(req.body, parsedJobTitles, {
+      allowNullResume: true,
+      allowOmittedResume: Boolean(existingConfig),
+    });
 
     if (missingFields.length > 0) {
       await cleanupUploadedResume(req);
@@ -475,25 +496,43 @@ export const updateSiteConfig = async (
       return;
     }
 
-    const cleanResumeUrl = typeof resumeUrl === "string" ? resumeUrl.trim() : "";
-    if (!isValidHttpUrl(cleanResumeUrl)) {
-      await cleanupUploadedResume(req);
-      res.status(400).json({
-        success: false,
-        message: "resumeUrl must be a valid http or https URL",
-      });
-      return;
-    }
-
     const setFields: Record<string, unknown> = {
       name: (name as string).trim(),
       jobTitles: parsedJobTitles!,
-      resumeUrl: (resumeUrl as string).trim(),
       statusMessage: (statusMessage as string).trim(),
       bioSummary: (bioSummary as string).trim(),
     };
+    const unsetFields: Record<string, unknown> = {};
 
-    if (typeof resumePublicId === "string" && resumePublicId.trim()) {
+    const uploadedResume = hasUploadedResumeFile(req);
+
+    if (resumeUrl === null) {
+      setFields.resumeUrl = null;
+      setFields.resumePublicId = null;
+      setFields.resumeFileName = "resume.pdf";
+      setFields.resumeUpdatedAt = null;
+      unsetFields.resumeDriveUrl = "";
+    } else if (resumeUrl !== undefined) {
+      const cleanResumeUrl = typeof resumeUrl === "string" ? resumeUrl.trim() : "";
+      if (!isValidHttpUrl(cleanResumeUrl)) {
+        await cleanupUploadedResume(req);
+        res.status(400).json({
+          success: false,
+          message: "resumeUrl must be a valid http or https URL",
+        });
+        return;
+      }
+      setFields.resumeUrl = cleanResumeUrl;
+      if (uploadedResume) {
+        setFields.resumeFileName =
+          typeof req.body.resumeFileName === "string" && req.body.resumeFileName.trim()
+            ? sanitizeResumeFilename(path.basename(req.body.resumeFileName.trim())) || "resume.pdf"
+            : "resume.pdf";
+        setFields.resumeUpdatedAt = new Date();
+      }
+    }
+
+    if (resumeUrl !== null && typeof resumePublicId === "string" && resumePublicId.trim()) {
       setFields.resumePublicId = sanitizeResumePublicId(resumePublicId.trim());
     }
 
@@ -510,7 +549,6 @@ export const updateSiteConfig = async (
     const incomingPublicId = typeof pfpPublicId === "string" ? pfpPublicId.trim() : undefined;
     const incomingUrl = typeof pfpUrl === "string" ? pfpUrl.trim() : undefined;
 
-    const existingConfig = await SiteConfig.findOne();
     const existingHistory: IPfpItem[] = existingConfig?.pfpHistory
       ? [...existingConfig.pfpHistory]
       : [];
@@ -588,6 +626,10 @@ export const updateSiteConfig = async (
       $set: setFields,
     };
 
+    if (Object.keys(unsetFields).length > 0) {
+      updateOps.$unset = unsetFields;
+    }
+
     if (newHistoryItem) {
       updateOps.$push = {
         pfpHistory: {
@@ -601,6 +643,7 @@ export const updateSiteConfig = async (
       new: true,
       upsert: true,
       runValidators: true,
+      ...(Object.keys(unsetFields).length > 0 ? { strict: false } : {}),
     });
 
 

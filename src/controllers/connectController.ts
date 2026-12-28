@@ -1,11 +1,10 @@
 import { Request, Response, NextFunction } from "express";
 import { Types } from "mongoose";
 import { SocialLink } from "../models/SocialLink";
-import { ContactMessage } from "../models/ContactMessage";
 import { cleanupUploadedResume } from "../middlewares/uploadMiddleware";
 import {
-  isValidEmail,
-  isValidSocialUrl,
+  isValidHttpUrl,
+  normalizeEmailSocialUrl,
   parseBooleanField,
   extractParamString,
 } from "../utils/stringUtils";
@@ -18,9 +17,9 @@ import {
 const MAX_SOCIAL_LABEL_LENGTH = 80;
 const MAX_SOCIAL_URL_LENGTH = 500;
 const MAX_SOCIAL_PLATFORM_LENGTH = 50;
-const MAX_CONTACT_NAME_LENGTH = 120;
-const MAX_CONTACT_EMAIL_LENGTH = 180;
-const MAX_CONTACT_MESSAGE_LENGTH = 4000;
+
+const isEmailPlatform = (platform: string): boolean =>
+  platform.trim().toLowerCase() === "email";
 
 const parseIntegerOrder = (value: unknown): number | null => {
   if (typeof value === "number") {
@@ -53,106 +52,6 @@ export const getConnectData = async (
         socials,
         resume,
       },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const submitContactMessage = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  try {
-    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
-
-    // Optional empty honeypot check (supports "honeypot" or "website")
-    for (const key of ["honeypot", "website"] as const) {
-      const val = body[key];
-      if (val !== undefined && val !== null) {
-        if (typeof val !== "string") {
-          res.status(400).json({
-            success: false,
-            message: "Invalid contact submission",
-          });
-          return;
-        }
-        if (val.trim() !== "") {
-          res.status(201).json({
-            success: true,
-            ok: true,
-            id: null,
-          });
-          return;
-        }
-      }
-    }
-
-    const rawName = body.name;
-    if (typeof rawName !== "string" || !rawName.trim()) {
-      res.status(400).json({
-        success: false,
-        message: "name is required and must be a non-empty string",
-      });
-      return;
-    }
-    const name = rawName.trim();
-    if (name.length > MAX_CONTACT_NAME_LENGTH) {
-      res.status(400).json({
-        success: false,
-        message: `name must be at most ${MAX_CONTACT_NAME_LENGTH} characters`,
-      });
-      return;
-    }
-
-    const rawEmail = body.email;
-    if (typeof rawEmail !== "string" || !rawEmail.trim()) {
-      res.status(400).json({
-        success: false,
-        message: "email is required and must be a valid email address",
-      });
-      return;
-    }
-    const email = rawEmail.trim().toLowerCase();
-    if (email.length > MAX_CONTACT_EMAIL_LENGTH || !isValidEmail(email)) {
-      res.status(400).json({
-        success: false,
-        message: "email must be a valid email address (max 180 characters)",
-      });
-      return;
-    }
-
-    const rawMessage = body.message;
-    if (typeof rawMessage !== "string" || !rawMessage.trim()) {
-      res.status(400).json({
-        success: false,
-        message: "message is required and must be a non-empty string",
-      });
-      return;
-    }
-    const message = rawMessage.trim();
-    if (message.length > MAX_CONTACT_MESSAGE_LENGTH) {
-      res.status(400).json({
-        success: false,
-        message: `message must be at most ${MAX_CONTACT_MESSAGE_LENGTH} characters`,
-      });
-      return;
-    }
-
-    const created = await ContactMessage.create({
-      name,
-      email,
-      message,
-      read: false,
-    });
-
-    const id = String(created._id);
-    res.status(201).json({
-      success: true,
-      ok: true,
-      id,
-      data: { id },
     });
   } catch (error) {
     next(error);
@@ -197,15 +96,6 @@ export const createSocial = async (
       return;
     }
 
-    const url = typeof body.url === "string" ? body.url.trim() : "";
-    if (!url || url.length > MAX_SOCIAL_URL_LENGTH || !isValidSocialUrl(url)) {
-      res.status(400).json({
-        success: false,
-        message: "url must be a valid http, https, or mailto URL",
-      });
-      return;
-    }
-
     const rawPlatform =
       typeof body.platform === "string" ? body.platform.trim() : "";
     const rawIcon = typeof body.icon === "string" ? body.icon.trim() : "";
@@ -224,6 +114,44 @@ export const createSocial = async (
         message: `icon must be at most ${MAX_SOCIAL_PLATFORM_LENGTH} characters`,
       });
       return;
+    }
+
+    let finalUrl: string;
+    let finalSubaddress = "";
+
+    if (isEmailPlatform(platform)) {
+      const normalized = normalizeEmailSocialUrl(body.url, body.subaddress);
+      if (normalized.error || !normalized.url) {
+        res.status(400).json({
+          success: false,
+          message: normalized.error || "url must be a valid email address or mailto URL",
+        });
+        return;
+      }
+      finalUrl = normalized.url;
+      finalSubaddress = normalized.subaddress ?? "";
+    } else {
+      if (
+        body.subaddress !== undefined &&
+        body.subaddress !== null &&
+        !(typeof body.subaddress === "string" && body.subaddress.trim() === "")
+      ) {
+        res.status(400).json({
+          success: false,
+          message: "subaddress is only supported for email social links",
+        });
+        return;
+      }
+
+      const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
+      if (!rawUrl || rawUrl.length > MAX_SOCIAL_URL_LENGTH || !isValidHttpUrl(rawUrl)) {
+        res.status(400).json({
+          success: false,
+          message: "url must be a valid http or https URL",
+        });
+        return;
+      }
+      finalUrl = rawUrl;
     }
 
     let order = 0;
@@ -254,7 +182,8 @@ export const createSocial = async (
 
     const social = await SocialLink.create({
       label,
-      url,
+      url: finalUrl,
+      subaddress: finalSubaddress,
       platform,
       icon,
       order,
@@ -285,6 +214,15 @@ export const updateSocial = async (
       return;
     }
 
+    const existing = await SocialLink.findById(id);
+    if (!existing) {
+      res.status(404).json({
+        success: false,
+        message: "Social link not found",
+      });
+      return;
+    }
+
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
     const updateData: Record<string, unknown> = {};
 
@@ -303,22 +241,7 @@ export const updateSocial = async (
       updateData.label = body.label.trim();
     }
 
-    if (body.url !== undefined) {
-      if (
-        typeof body.url !== "string" ||
-        !body.url.trim() ||
-        body.url.trim().length > MAX_SOCIAL_URL_LENGTH ||
-        !isValidSocialUrl(body.url.trim())
-      ) {
-        res.status(400).json({
-          success: false,
-          message: "url must be a valid http, https, or mailto URL",
-        });
-        return;
-      }
-      updateData.url = body.url.trim();
-    }
-
+    let effectivePlatform = existing.platform;
     if (body.platform !== undefined) {
       if (
         typeof body.platform !== "string" ||
@@ -331,7 +254,8 @@ export const updateSocial = async (
         });
         return;
       }
-      updateData.platform = body.platform.trim();
+      effectivePlatform = body.platform.trim();
+      updateData.platform = effectivePlatform;
     }
 
     if (body.icon !== undefined) {
@@ -347,6 +271,57 @@ export const updateSocial = async (
         return;
       }
       updateData.icon = body.icon.trim();
+    }
+
+    const touchedUrlOrSubaddressOrPlatform =
+      body.url !== undefined ||
+      body.subaddress !== undefined ||
+      body.platform !== undefined;
+
+    if (touchedUrlOrSubaddressOrPlatform) {
+      if (isEmailPlatform(effectivePlatform)) {
+        const sourceUrl = body.url !== undefined ? body.url : existing.url;
+        const normalized = normalizeEmailSocialUrl(sourceUrl, body.subaddress);
+        if (normalized.error || !normalized.url) {
+          res.status(400).json({
+            success: false,
+            message: normalized.error || "url must be a valid email address or mailto URL",
+          });
+          return;
+        }
+        updateData.url = normalized.url;
+        updateData.subaddress = normalized.subaddress ?? "";
+      } else {
+        if (
+          body.subaddress !== undefined &&
+          body.subaddress !== null &&
+          !(typeof body.subaddress === "string" && body.subaddress.trim() === "")
+        ) {
+          res.status(400).json({
+            success: false,
+            message: "subaddress is only supported for email social links",
+          });
+          return;
+        }
+
+        const sourceUrl = body.url !== undefined ? body.url : existing.url;
+        if (
+          typeof sourceUrl !== "string" ||
+          !sourceUrl.trim() ||
+          sourceUrl.trim().length > MAX_SOCIAL_URL_LENGTH ||
+          !isValidHttpUrl(sourceUrl.trim())
+        ) {
+          res.status(400).json({
+            success: false,
+            message: "url must be a valid http or https URL",
+          });
+          return;
+        }
+        updateData.url = sourceUrl.trim();
+        if (body.platform !== undefined || body.subaddress !== undefined) {
+          updateData.subaddress = "";
+        }
+      }
     }
 
     if (body.order !== undefined) {
@@ -483,135 +458,6 @@ export const deleteAdminResume = async (
       fileName: result.resume.fileName,
       updatedAt: result.resume.updatedAt,
       data: result.resume,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-// ---------------------------------------------------------------------------
-// Admin Contact Messages Inbox
-// ---------------------------------------------------------------------------
-
-export const getAdminMessages = async (
-  _req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  try {
-    const [messages, unreadCount] = await Promise.all([
-      ContactMessage.find().sort({ createdAt: -1 }),
-      ContactMessage.countDocuments({ read: false }),
-    ]);
-
-    res.status(200).json({
-      success: true,
-      count: messages.length,
-      unreadCount,
-      data: messages,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const updateAdminMessage = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  try {
-    const id = extractParamString(req.params.id);
-    if (!Types.ObjectId.isValid(id)) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid message ID",
-      });
-      return;
-    }
-
-    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
-
-    if (body.read !== undefined) {
-      const parsedRead = parseBooleanField(body.read, "read");
-      if (parsedRead.error !== undefined || parsedRead.value === undefined) {
-        res.status(400).json({
-          success: false,
-          message: parsedRead.error || "read must be a boolean",
-        });
-        return;
-      }
-
-      const updated = await ContactMessage.findByIdAndUpdate(
-        id,
-        { $set: { read: parsedRead.value } },
-        { new: true, runValidators: true }
-      );
-      if (!updated) {
-        res.status(404).json({
-          success: false,
-          message: "Message not found",
-        });
-        return;
-      }
-
-      res.status(200).json({
-        success: true,
-        data: updated,
-      });
-      return;
-    }
-
-    // If read is omitted, atomically toggle the current value in MongoDB
-    const toggled = await ContactMessage.findByIdAndUpdate(
-      id,
-      [{ $set: { read: { $not: "$read" } } }],
-      { new: true }
-    );
-    if (!toggled) {
-      res.status(404).json({
-        success: false,
-        message: "Message not found",
-      });
-      return;
-    }
-
-    res.status(200).json({
-      success: true,
-      data: toggled,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const deleteAdminMessage = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  try {
-    const id = extractParamString(req.params.id);
-    if (!Types.ObjectId.isValid(id)) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid message ID",
-      });
-      return;
-    }
-
-    const deleted = await ContactMessage.findByIdAndDelete(id);
-    if (!deleted) {
-      res.status(404).json({
-        success: false,
-        message: "Message not found",
-      });
-      return;
-    }
-
-    res.status(200).json({
-      success: true,
-      data: deleted,
     });
   } catch (error) {
     next(error);
